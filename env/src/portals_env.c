@@ -1,0 +1,250 @@
+// Copyright (c) 2026 ceil.dev
+// SPDX-License-Identifier: MIT
+
+// The env: the four functions portals_env.h names, answered from the program's rows, whether every row can be
+// answered, and the four as the actions the core runs. A path, a value and a payload come from the other side:
+// they are read only with the core's reader, and a name is only compared, whole, with the keys.
+#include "portals_env.h"
+
+static const char *const types[] = { "number", "string", "boolean", "function", "object" }; // by a row's `type`
+
+// A value can be set when its row says `.writable` and there is a place for it: `.set`, or `.at`.
+static bool settable(const portal_env_row *at) {
+  uint8_t type = at->any.type;
+  return type == PORTAL_ENV_TYPE_NUMBER    ? at->number.writable && (at->number.set || at->number.at)
+         : type == PORTAL_ENV_TYPE_BOOLEAN ? at->boolean.writable && (at->boolean.set || at->boolean.at)
+                                           : type == PORTAL_ENV_TYPE_STRING && at->string.writable && (at->string.set || at->string.at);
+}
+
+// Writes a value of `type`.
+static void write_value(uint8_t type, const portal_env_value *v, portal_writer *w) {
+  if (type == PORTAL_ENV_TYPE_NUMBER) portal_write_int(w, v->number);
+  if (type == PORTAL_ENV_TYPE_STRING)
+    portal_write_bytes(w, PORTAL_TEXT, v->length ? (portal_bytes){ (const uint8_t *)v->string, v->length } : portal_bytes_of(v->string ? v->string : ""));
+  if (type == PORTAL_ENV_TYPE_BOOLEAN) portal_write_bool(w, v->boolean);
+}
+
+// Reads one value of `type`. False: the next item is not one, or it is a number outside int32_t. A text
+// stays where it is, and the empty text is "", so that a text of length 0 is a C string.
+static bool take(uint8_t type, portal_reader *r, portal_env_value *v) {
+  if (type == PORTAL_ENV_TYPE_STRING) {
+    portal_bytes text = portal_read_bytes(r, PORTAL_TEXT);
+    v->string = text.length ? (const char *)text.at : "";
+    v->length = text.length;
+    return r->at != NULL;
+  }
+  if (type == PORTAL_ENV_TYPE_BOOLEAN) {
+    v->boolean = portal_read_bool(r);
+    return r->at != NULL;
+  }
+  v->number = portal_read_int(r);
+  return type == PORTAL_ENV_TYPE_NUMBER && r->at != NULL;
+}
+
+// The row named `name` among the rows of `at`. NULL: none is, or `at` is not an object.
+static const portal_env_row *row_named(const portal_env_row *at, portal_bytes name) {
+  for (size_t i = 0; at->any.type == PORTAL_ENV_TYPE_OBJECT && i < at->object.count; i++)
+    if (portal_is(name, at->object.children[i]->any.key)) return at->object.children[i];
+  return NULL;
+}
+
+// Every row of the object `at` can be answered: it has a key, a function has a `.call`, a row that says
+// `.writable` has a place for the value, and a text with `.at` has a `.size`. So can the rows below it, and
+// those of what a function takes or gives.
+static bool whole(const portal_env_row *at) {
+  for (size_t i = 0; at->any.type == PORTAL_ENV_TYPE_OBJECT && i < at->object.count; i++) {
+    const portal_env_row *row = at->object.children[i];
+    uint8_t type = row->any.type;
+    bool function = type == PORTAL_ENV_TYPE_FUNCTION;
+    bool writable = type == PORTAL_ENV_TYPE_NUMBER    ? row->number.writable
+                    : type == PORTAL_ENV_TYPE_BOOLEAN ? row->boolean.writable
+                                                      : type == PORTAL_ENV_TYPE_STRING && row->string.writable;
+    bool unsized = type == PORTAL_ENV_TYPE_STRING && row->string.at && !row->string.size;
+    if (!row->any.key || (writable && !settable(row)) || (function && !row->function.call) || unsized || !whole(row)) return false;
+    if (function && ((row->function.input && !whole(row->function.input)) || (row->function.output && !whole(row->function.output))))
+      return false;
+  }
+  return true;
+}
+
+// The row `path` names, from the env down. NULL: nothing is there, or `path` is not a list of texts and
+// nothing after it.
+static const portal_env_row *find_row(const portal_env *env, portal_bytes path) {
+  const portal_env_row *at = env->root;
+  portal_reader r = portal_reader_of(path);
+  for (uint32_t names = portal_read(&r, PORTAL_LIST); at && r.at && names; names--) at = row_named(at, portal_read_bytes(&r, PORTAL_TEXT));
+  return r.at && r.at == r.end ? at : NULL;
+}
+
+// What `get` answers for a row: its value, or a map of the values of its rows by name, and so on down. A
+// function has no value: the map leaves it out. A value is what its `.get` gives, else what is at its `.at`,
+// else its `.value`.
+static void answer(const portal_env_row *at, portal_writer *w) {
+  uint8_t type = at->any.type;
+  portal_env_value v = { .number = 0 };
+  if (type == PORTAL_ENV_TYPE_NUMBER) v.number = at->number.get ? at->number.get() : at->number.at ? *at->number.at : at->number.value;
+  if (type == PORTAL_ENV_TYPE_BOOLEAN) v.boolean = at->boolean.get ? at->boolean.get() : at->boolean.at ? *at->boolean.at : at->boolean.value;
+  if (type == PORTAL_ENV_TYPE_STRING) v.string = at->string.get ? at->string.get() : at->string.at ? at->string.at : at->string.value;
+  if (type != PORTAL_ENV_TYPE_OBJECT) {
+    write_value(type, &v, w);
+    return;
+  }
+  uint32_t values = 0;
+  for (size_t i = 0; i < at->object.count; i++) values += at->object.children[i]->any.type != PORTAL_ENV_TYPE_FUNCTION;
+  portal_write(w, PORTAL_MAP, values);
+  for (size_t i = 0; i < at->object.count; i++)
+    if (at->object.children[i]->any.type != PORTAL_ENV_TYPE_FUNCTION) {
+      portal_write_text(w, at->object.children[i]->any.key);
+      answer(at->object.children[i], w);
+    }
+}
+
+// A node of the schema: `key` in a list of children, `type`, `meta` when something is said of it, then
+// `children` with an object. A node under `input` or `output` describes a value that travels: it says
+// its type, description, unit and children.
+static void node(const portal_env_row *at, const char *key, bool travels, portal_writer *w) {
+  uint8_t type = at->any.type;
+  bool function = type == PORTAL_ENV_TYPE_FUNCTION && !travels, writable = !travels && settable(at);
+  const char *unit = type == PORTAL_ENV_TYPE_NUMBER ? at->number.unit : type == PORTAL_ENV_TYPE_STRING ? at->string.unit : NULL;
+  const char *const said[][2] = { { "key", key }, { "type", types[type] }, { "description", at->any.description }, { "unit", unit } };
+  const portal_env_row *const inout[] = { function ? at->function.input : NULL, function ? at->function.output : NULL };
+  uint32_t meta = (uint32_t)((said[2][1] != NULL) + (said[3][1] != NULL) + writable + (inout[0] != NULL) + (inout[1] != NULL));
+  portal_write(w, PORTAL_MAP, (uint32_t)(key != NULL) + 1 + (meta > 0) + (type == PORTAL_ENV_TYPE_OBJECT));
+  for (size_t i = 0; i < 4; i++) {
+    if (i == 2 && meta) { // what is said after the type is under `meta`
+      portal_write_text(w, "meta");
+      portal_write(w, PORTAL_MAP, meta);
+    }
+    if (said[i][1]) {
+      portal_write_text(w, said[i][0]);
+      portal_write_text(w, said[i][1]);
+    }
+  }
+  if (writable) {
+    portal_write_text(w, "writable");
+    portal_write_bool(w, true);
+  }
+  for (size_t i = 0; i < 2; i++)
+    if (inout[i]) {
+      portal_write_text(w, i ? "output" : "input");
+      node(inout[i], NULL, true, w);
+    }
+  if (type != PORTAL_ENV_TYPE_OBJECT) return;
+  portal_write_text(w, "children");
+  portal_write(w, PORTAL_LIST, (uint32_t)at->object.count);
+  for (size_t i = 0; i < at->object.count; i++) node(at->object.children[i], at->object.children[i]->any.key, travels, w);
+}
+
+// Fills what a function takes from a payload, as its `input` says. False: the payload does not fit.
+static bool fill(const portal_env_row *input, portal_bytes payload, portal_env_value *takes) {
+  portal_reader r = portal_reader_of(payload);
+  bool seen[PORTAL_ENV_MAX_INPUTS] = { false };
+  if (input->any.type != PORTAL_ENV_TYPE_OBJECT) return take(input->any.type, &r, takes) && r.at == r.end;
+  uint32_t pairs = portal_read(&r, PORTAL_MAP);
+  if (pairs != input->object.count || pairs > PORTAL_ENV_MAX_INPUTS) return false;
+  for (uint32_t i = 0; i < pairs && r.at; i++) {
+    portal_bytes name = portal_read_bytes(&r, PORTAL_TEXT);
+    size_t child = 0;
+    while (child < pairs && !portal_is(name, input->object.children[child]->any.key)) child++;
+    if (child == pairs || seen[child] || !take(input->object.children[child]->any.type, &r, &takes[child])) return false;
+    seen[child] = true;
+  }
+  return r.at && r.at == r.end;
+}
+
+bool portal_env_complete(const portal_env *env) {
+  return whole(env->root);
+}
+
+portal_code portal_env_schema(const portal_env *env, portal_writer *into) {
+  node(env->root, NULL, false, into);
+  return PORTAL_OK;
+}
+
+portal_code portal_env_get(const portal_env *env, portal_bytes path, portal_writer *into) {
+  const portal_env_row *at = find_row(env, path);
+  if (!at) return PORTAL_UNKNOWN;
+  if (at->any.type == PORTAL_ENV_TYPE_FUNCTION) return PORTAL_DENIED; // a function has no value
+  answer(at, into);
+  return PORTAL_OK;
+}
+
+// A value that is set goes to `.set` first, which may refuse it, then to `.at`. A text that does not fit
+// its `.size` with the zero after it is refused before.
+portal_code portal_env_set(const portal_env *env, portal_bytes path, portal_bytes value) {
+  const portal_env_row *at = find_row(env, path);
+  portal_reader r = portal_reader_of(value);
+  portal_env_value v = { .number = 0 };
+  if (!at) return PORTAL_UNKNOWN;
+  if (!settable(at)) return PORTAL_DENIED;
+  if (!take(at->any.type, &r, &v) || r.at != r.end) return PORTAL_FAILED;
+  bool number = at->any.type == PORTAL_ENV_TYPE_NUMBER, boolean = at->any.type == PORTAL_ENV_TYPE_BOOLEAN;
+  bool taken = number    ? !at->number.set || at->number.set(v.number)
+               : boolean ? !at->boolean.set || at->boolean.set(v.boolean)
+                         : (!at->string.at || v.length < at->string.size) && (!at->string.set || at->string.set(v.string, v.length));
+  if (taken && number && at->number.at) *at->number.at = v.number;
+  if (taken && boolean && at->boolean.at) *at->boolean.at = v.boolean;
+  if (taken && !number && !boolean && at->string.at) {
+    memcpy(at->string.at, v.string, v.length);
+    at->string.at[v.length] = 0;
+  }
+  return taken ? PORTAL_OK : PORTAL_FAILED;
+}
+
+portal_code portal_env_call(const portal_env *env, portal_bytes path, portal_bytes payload, portal_writer *into) {
+  const portal_env_row *at = find_row(env, path);
+  portal_env_value takes[PORTAL_ENV_MAX_INPUTS] = { { .number = 0 } }, gives;
+  if (!at) return PORTAL_UNKNOWN;
+  if (at->any.type != PORTAL_ENV_TYPE_FUNCTION) return PORTAL_DENIED;
+  if (at->function.input && !fill(at->function.input, payload, takes)) gives = portal_env_error(.reason = "the payload is not what it takes");
+  else gives = at->function.call(at->function.input ? takes : NULL);
+  if (gives.failed && gives.reason) portal_write_text(into, gives.reason);
+  if (gives.failed) return gives.code >= PORTAL_DENIED && gives.code <= PORTAL_TIMEOUT ? (portal_code)gives.code : PORTAL_FAILED;
+  if (at->function.output) write_value(at->function.output->any.type, &gives, into);
+  return PORTAL_OK;
+}
+
+// ───────────────────────────────── through the core ──────────────────────────
+
+// `set` takes [path, value], and `call` [path] or [path, payload]: the path, and what follows it. How many items
+// the list has, or 0 when it is of another form.
+static uint32_t apart(portal_bytes body, portal_bytes *path, portal_bytes *after) {
+  portal_reader r = portal_reader_of(body);
+  uint32_t items = portal_read(&r, PORTAL_LIST);
+  path->at = r.at;
+  for (uint32_t names = portal_read(&r, PORTAL_LIST); r.at && names; names--) portal_read_bytes(&r, PORTAL_TEXT);
+  path->length = r.at ? (size_t)(r.at - path->at) : 0;
+  *after = (portal_bytes){ r.at, r.at ? (size_t)(r.end - r.at) : 0 };
+  return r.at && items == (after->length ? 2u : 1u) ? items : 0;
+}
+
+// The four actions as the core runs them, each with the function above of its name.
+static portal_code run_schema(const portal_event *call, portal_writer *answer, const void *env) {
+  (void)call;
+  return portal_env_schema(env, answer);
+}
+
+static portal_code run_get(const portal_event *call, portal_writer *answer, const void *env) {
+  return portal_env_get(env, call->body, answer);
+}
+
+static portal_code run_set(const portal_event *call, portal_writer *answer, const void *env) {
+  portal_bytes path, value;
+  (void)answer;
+  return apart(call->body, &path, &value) == 2 ? portal_env_set(env, path, value) : PORTAL_UNKNOWN;
+}
+
+static portal_code run_call(const portal_event *call, portal_writer *answer, const void *env) {
+  portal_bytes path, payload;
+  uint32_t items = apart(call->body, &path, &payload);
+  return items ? portal_env_call(env, path, items == 2 ? payload : PORTAL_NONE, answer) : PORTAL_UNKNOWN;
+}
+
+// portal_env_complete, for the env the core is handed.
+static bool answerable(const void *env) {
+  return portal_env_complete(env);
+}
+
+static const portal_action actions[] = { { "schema", run_schema }, { "get", run_get }, { "set", run_set }, { "call", run_call } };
+
+const portal_actions portal_env_actions = { "env", actions, sizeof actions / sizeof *actions, answerable };

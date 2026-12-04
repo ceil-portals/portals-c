@@ -1,0 +1,40 @@
+# Makes the GitHub release when a version tag is pushed.
+#
+# The libraries are taken as source, from the repository at a version tag: there is no registry they are uploaded
+# to. So the tag is the release, from the moment it is pushed, and this run only tests what was tagged and writes
+# the GitHub release. Have CI pass on main before tagging.
+#
+# To release:
+#   git tag -a v0.2.0 -m 0.2.0 && git push origin v0.2.0
+#
+# Portals in Rust and in Swift hold this repository as a git submodule: each takes a new version when its submodule
+# is moved to the new tag.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write # the GitHub release
+    steps:
+      - uses: actions/checkout@v7
+      # The core is held to the paradigm's cases, which are in a repository of their own.
+      - name: Fetch the paradigm
+        run: git clone --depth 1 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
+      - run: make test PARADIGM="$RUNNER_TEMP/portals-paradigm"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes

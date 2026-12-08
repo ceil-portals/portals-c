@@ -1,8 +1,8 @@
-# An ether in C: its two tries, and its size on a small processor.
+# An ether in C: its two tests, and its size on a small processor.
 #
-#   make test     builds the two tries under the memory checkers, and runs them: a second ether, in memory, under
+#   make test     builds the two tests under the sanitizers, and runs them: a second ether, in memory, under
 #                 two cores, and the stream ether over a pipe in memory
-#   make size     code size and RAM on a Cortex-M33 (needs a clang that has ARM targets)
+#   make size     code size and RAM on a Cortex-M33 (needs a clang with ARM targets)
 #   make clean
 #
 #   BUILD=dir     where the built files go (default: build)
@@ -17,7 +17,7 @@ test: $(BUILD)/memory $(BUILD)/stream
 	@$(BUILD)/memory
 	@$(BUILD)/stream
 
-# Two places for connections: a place that is not given back shows.
+# Two connection slots, so that a slot that is not freed shows up.
 $(BUILD)/memory: tests/memory.c src/ether.c src/ether.h $(CORE) $(C)/src/portals.h
 	@mkdir -p $(BUILD)
 	@$(CC) $(STRICT) $(CHECKED) -DPORTAL_MAX_CONNECTIONS=2 $(CORE) src/ether.c tests/memory.c -o $@
@@ -26,8 +26,8 @@ $(BUILD)/stream: tests/stream.c src/ether-stream.c src/ether-stream.h src/ether.
 	@mkdir -p $(BUILD)
 	@$(CC) $(STRICT) $(CHECKED) $(CORE) src/ether.c src/ether-stream.c tests/stream.c -o $@
 
-# ether.c and ether-stream.c, each alone, built for a bare Cortex-M33, and one of each ether. The core's tests/size/string.h stands in for the
-# C library. On a Mac the llvm tools are reached through xcrun.
+# ether.c and ether-stream.c, each on its own, built for a bare Cortex-M33, and one instance of each ether. The core's tests/size/string.h
+# replaces the C library. On a Mac the llvm tools are run through xcrun.
 ARM = --target=thumbv8m.main-none-eabi -mcpu=cortex-m33 -mthumb -ffreestanding -Os -I$(C)/tests/size $(STRICT)
 LLVM ?= $(shell command -v xcrun)
 

@@ -1,10 +1,10 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the shape of an ether with a second ether: a tiny one that lives in this program only, two ends in
-// memory with a list of frames each way, which can lose a frame and end the link. A host and a visitor, each a
-// core over one end, run the loop of ether.h, ether_step, once a step for each side. Each thing checked is one
-// line. It ends with 1 when one is not right.
+// Tests the shape of an ether with a second ether: a tiny one that exists only in this program, two ends in
+// memory with a list of frames in each direction, which can lose a frame and end the link. A host and a visitor,
+// each a core over one end, run the loop of ether.h, ether_step, once per step for each side. Each test prints
+// one line. It exits with 1 if any test fails.
 #include "ether.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -34,7 +34,7 @@ typedef struct {
   uint8_t frame[PORTAL_FRAME_SIZE];
 } item;
 
-// What the core asked of an end.
+// A listen or unlisten call that the core made on an end.
 typedef struct {
   bool listen; // listen, or unlisten
   char id[40];
@@ -47,14 +47,14 @@ struct memory {
   memory *other;  // the end its frames go to
   item items[16]; // what arrived, oldest first
   size_t count;
-  item taken;     // what was handed on last: the core reads it where it is
-  unsigned listened, sent, lose, gone; // ids listened for; frames sent; the lose-th from now is lost; frames that came unheard
+  item taken;     // what was passed on last: the core reads it in place
+  unsigned listened, sent, lose, gone; // ids listened for; frames sent; the lose-th from now is lost; frames dropped unheard
   asked log[8];
   size_t logged;
 };
 
 static void put(memory *to, item what) {
-  if (to->count == sizeof to->items / sizeof *to->items) exit(3); // the try's lists are too small
+  if (to->count == sizeof to->items / sizeof *to->items) exit(3); // the test's lists are too small
   to->items[to->count++] = what;
 }
 
@@ -84,7 +84,8 @@ static void memory_send(ether *e, uint32_t link, const uint8_t *frame, size_t le
   put(here->other, what);
 }
 
-// Nothing waits in memory: an empty list is a silence. The medium vouches for a visitor by its link's number.
+// Nothing waits in memory: an empty list is a silence. The sender's identity, as reported by the ether, is the
+// number of its link.
 static bool memory_poll(ether *e, int32_t wait_ms) {
   memory *here = (memory *)e;
   (void)wait_ms;
@@ -100,7 +101,7 @@ static bool memory_poll(ether *e, int32_t wait_ms) {
   return true;
 }
 
-// The link is over, at both ends, after what each end has already.
+// The link ends, at both ends, after the items already queued at each.
 static void end_link(memory *one, memory *other, uint32_t link) {
   item over = { link, true, 0, { 0 } };
   put(one, over);
@@ -109,7 +110,7 @@ static void end_link(memory *one, memory *other, uint32_t link) {
 
 // ── the cores ────────────────────────────────────────────────────────────────
 
-static uint32_t random32(void) { // enough for a try, not for a device
+static uint32_t random32(void) { // good enough for a test, not for a device
   static uint32_t seed = 2463534242u;
   seed ^= seed << 13;
   seed ^= seed >> 17;
@@ -117,7 +118,7 @@ static uint32_t random32(void) { // enough for a try, not for a device
   return seed;
 }
 
-// The host lets every visitor in but one that the medium vouches for as 2.
+// The host accepts every visitor except one whose identity, as reported by the ether, is 2.
 static bool allow(const portal_event *call, portals_core *core) {
   (void)core;
   return call->who != 2;
@@ -129,7 +130,7 @@ static memory host_end, visitor_end;
 static memory host_end = { .base = { memory_listen, memory_unlisten, memory_send, memory_poll, NULL, NULL }, .other = &visitor_end };
 static memory visitor_end = { .base = { memory_listen, memory_unlisten, memory_send, memory_poll, NULL, NULL }, .other = &host_end };
 
-// The lamp's one action: it answers its payload.
+// The lamp's one action: it returns its payload.
 static portal_code echo(const portal_event *call, portal_writer *answer, const void *context) {
   (void)context;
   portal_write_packed(answer, call->body);
@@ -137,7 +138,7 @@ static portal_code echo(const portal_event *call, portal_writer *answer, const v
 }
 static const portal_action lamp_actions[] = { { "echo", echo } };
 
-// What @describe answers, packed by hand: { "id": "lamp", "description": "a lamp", "actions": { "echo": {} } }
+// What @describe returns, packed by hand: { "id": "lamp", "description": "a lamp", "actions": { "echo": {} } }
 static portal_bytes about(void) {
   static const char *const said[] = { "id", "lamp", "description", "a lamp", "actions" };
   static uint8_t room[48];
@@ -150,15 +151,15 @@ static portal_bytes about(void) {
   return portal_written(&w);
 }
 
-static const uint8_t name[] = { 0x67, 'v', 'i', 's', 'i', 't', 'o', 'r' }; // the text "visitor", packed
+static const uint8_t name[] = { 0x67, 'v', 'i', 's', 'i', 't', 'o', 'r' }; // the string "visitor", packed
 
-// What each side's handle was told.
+// What each side's handle callback received.
 typedef struct {
   unsigned opens, closes, calls;
   uint32_t opened;         // the connection of the latest open
   portal_code closed_with; // the latest close: its code and message
   char closed_saying[48];
-  uint32_t asked;          // the call this side waits for, and what came back for it
+  uint32_t asked;          // the call this side is waiting for, and its reply
   unsigned replies;
   portal_code code;
   size_t length;
@@ -166,7 +167,7 @@ typedef struct {
 } told;
 static told host_told, visitor_told;
 
-// What happens to either side. The host's lamp is answered by the core; the visitor answers `name` with "visitor".
+// The events of either side. The core serves the host's lamp; the visitor replies to `name` with "visitor".
 static void handle(const portal_event *event, portals_core *core) {
   told *t = core == &host ? &host_told : &visitor_told;
   bool named = portal_is(event->method, "name");
@@ -202,15 +203,15 @@ static bool answered(const told *t, portal_bytes body) {
          (!body.length || !memcmp(t->answer, body.at, body.length));
 }
 
-// The loop of ether.h, for each side once a step.
+// The loop of ether.h: each step runs it once for each side.
 static void steps(int count) {
   while (count-- > 0) {
-    ether_step(&host_end.base, 1000); // a second of silence: what is not confirmed is said again
+    ether_step(&host_end.base, 1000); // a second of silence: unacknowledged entries are resent
     ether_step(&visitor_end.base, 1000);
   }
 }
 
-// The id a visit of the visitor's goes by, while it lasts.
+// The id that one of the visitor's visits uses, while it lasts.
 static void id_of(uint32_t visit, char *id, size_t size) {
   for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
     const portal_connection *c = &getFromState(&visitor, connections)[i];
@@ -218,7 +219,7 @@ static void id_of(uint32_t visit, char *id, size_t size) {
   }
 }
 
-// The places of a core that hold a connection.
+// The number of a core's slots that hold a connection.
 static int taken(portals_core *core) {
   int count = 0;
   for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) count += getFromState(&getFromState(core, connections)[i], handle) != 0;
@@ -235,7 +236,7 @@ int main(void) {
   char id[40] = "", denied_id[40] = "";
   portal_api missing = api;
   missing.random = NULL;
-  setInState(&host, context, &host_told); // each core's context, the program's own
+  setInState(&host, context, &host_told); // each core's context, the application's own (here, this test's)
   setInState(&visitor, context, &visitor_told);
   bool refused = !ether_plug(&host_end.base, &host, &missing) && !getFromState(&host, api) && !host_end.base.core;
   if (!ether_plug(&host_end.base, &host, &api) || !ether_plug(&visitor_end.base, &visitor, &api)) return 3;

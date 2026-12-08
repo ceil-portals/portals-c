@@ -1,7 +1,7 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// A stand-in for Zephyr's <zephyr/bluetooth/gatt.h>, for the tries on a desk computer: it is not Zephyr.
+// A stub for Zephyr's <zephyr/bluetooth/gatt.h>, for the tests on a development machine: it is not Zephyr.
 #ifndef STANDIN_GATT_H
 #define STANDIN_GATT_H
 
@@ -62,7 +62,7 @@ enum { BT_GATT_WRITE_FLAG_PREPARE = 1, BT_GATT_WRITE_FLAG_CMD = 2, BT_GATT_WRITE
 uint16_t bt_gatt_get_mtu(struct bt_conn *conn);
 int bt_gatt_notify(struct bt_conn *conn, const struct bt_gatt_attr *attr, const void *data, uint16_t len);
 
-// For the tries: what a notification comes to, which the try decides.
+// For the tests: the result of a notification, which the test decides.
 extern int (*standin_notify)(struct bt_conn *conn, const struct bt_gatt_attr *attr, const void *data, uint16_t len);
 
 #endif

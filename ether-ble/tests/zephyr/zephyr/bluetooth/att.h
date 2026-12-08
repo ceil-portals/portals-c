@@ -1,7 +1,7 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// A stand-in for Zephyr's <zephyr/bluetooth/att.h>, for the tries on a desk computer: it is not Zephyr.
+// A stub for Zephyr's <zephyr/bluetooth/att.h>, for the tests on a development machine: it is not Zephyr.
 #ifndef STANDIN_ATT_H
 #define STANDIN_ATT_H
 

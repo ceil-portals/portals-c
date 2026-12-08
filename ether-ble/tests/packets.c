@@ -1,12 +1,12 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the packets: ether_ble_cut_next and ether_ble_join case by case, and the three UUIDs as 16 bytes. The
-// same cases are the fixture conformance/packets.json, which the other end of the wire reads.
+// Tests the packets: ether_ble_cut_next and ether_ble_join case by case, and the three UUIDs as 16 bytes. The
+// same test cases make up the fixture conformance/packets.json, which the other end of the wire reads.
 //
-//   packets FILE   runs every case, one line each, and checks that FILE is the fixture these cases make. It
-//                  ends with 1 when something is not right
-//   packets json   prints the fixture, when every case is right
+//   packets FILE   runs every test case, one line each, and checks that FILE is the fixture these cases
+//                  generate. It exits with 1 if anything fails
+//   packets json   prints the fixture, if every test case passes
 #include "ether-ble.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,7 +27,7 @@ static void check(bool ok, const char *format, ...) {
   va_end(args);
 }
 
-// ── the fixture, as it is made ───────────────────────────────────────────────
+// ── the fixture, as it is generated ──────────────────────────────────────────
 
 static char json[1 << 15];
 static size_t json_length;
@@ -50,9 +50,9 @@ static size_t unhex(const char *text, uint8_t *bytes) {
   return length;
 }
 
-// ── the cases ────────────────────────────────────────────────────────────────
+// ── the test cases ───────────────────────────────────────────────────────────
 
-// The frame is `length` bytes 00 01 02 ..., and leaves as `packets` packets. 0: it cannot leave.
+// The frame is `length` bytes 00 01 02 ..., and is sent as `packets` packets, or 0 if it cannot be sent.
 typedef struct {
   const char *name;
   size_t room, length, packets;
@@ -71,7 +71,7 @@ static const cut_case cuts[] = {
   { "the room of an ATT MTU of 247", 244, 500, 3 },
 };
 
-// The packets that arrive, and the frames handed on, in hex. Each list ends at NULL.
+// The packets that arrive, and the frames passed on, in hex. Each list ends with NULL.
 typedef struct {
   const char *name;
   size_t capacity;
@@ -96,7 +96,7 @@ static const join_case joins[] = {
 
 #define COUNT(list) (sizeof list / sizeof *list)
 
-// Cuts the frame, and joins its packets again. Each packet but the last fills the room, its first byte is
+// Cuts the frame, and joins its packets again. Each packet except the last fills the room, its first byte is
 // its place, and only the last one has LAST.
 static void try_cut(const cut_case *x) {
   uint8_t frame[512], packet[256], again[512];
@@ -140,7 +140,7 @@ static void try_join(const join_case *x) {
   check(right && !x->frames[made], "join: %s: %zu frame%s", x->name, made, made == 1 ? "" : "s");
 }
 
-// The 16 bytes are the text's 32 digits, the last byte first.
+// The 16 bytes are the string's 32 hex digits, the last byte first.
 static bool is_text(const uint8_t *bytes, size_t size, const char *text) {
   char digits[33] = { 0 };
   uint8_t read[16];

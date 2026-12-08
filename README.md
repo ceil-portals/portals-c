@@ -1,21 +1,21 @@
 # Portals in C
 
-Portals lets one program call the functions of another by name, over a radio, a wire, Bluetooth or a pipe. A program exposes actions under a name, another enters that name and calls them, and each call ends with a value or an error. These libraries are portals in C, made for small devices: no heap, no clock, no threads, and every size fixed at build time. They comply with CEIL Portals, version 1.
+Portals lets one compute environment reach another: a browser page, a server, a phone app, a microcontroller. One side exposes actions under a name, and the other enters that name and calls them. The two sides can talk over a radio, a wire, Bluetooth or a pipe, and each call ends with a value or an error. These libraries implement Portals in C for small devices: no heap, no clock, no threads, and every size is fixed at build time. They comply with CEIL Portals, version 1.
 
 ## The folders
 
-| Folder | What it is for |
+| Folder | Description |
 | --- | --- |
-| [`core`](core) | The portals core: frames, connections and calls. The other three stand on it |
-| [`env`](env) | The env, the standard type of what is exposed: properties by name, read with `get`, written with `set`, called with `call`, and described by `schema` |
-| [`ether`](ether) | What carries the frames: the shape every ether has, how one is plugged into a core, and the stream ether, for a pipe or a serial port |
+| [`core`](core) | The portals core: frames, connections and calls. The other three libraries are built on it |
+| [`env`](env) | The env, the standard type for what you expose: named properties that are read with `get`, written with `set`, called with `call`, and described by `schema` |
+| [`ether`](ether) | The ether, which carries the frames: the interface every ether has, how to plug one into a core, and the stream ether, for a pipe or a serial port |
 | [`ether-ble`](ether-ble) | The Bluetooth LE ether, and its port for Zephyr |
 
-The README of each folder has the whole of its API.
+The README in each folder documents its complete API.
 
-## The smallest programs
+## Minimal examples
 
-Both run on a desk computer, over stdin and stdout, with the stream ether, and end when their input ends. These two functions are all of their medium:
+Both examples run on a desktop computer over stdin and stdout, with the stream ether, and exit when their input ends. These two functions are all the medium code they need:
 
 ```c
 #include "ether-stream.h"
@@ -27,10 +27,10 @@ static bool ended; // stdin ended
 
 static int get(ether_stream *stream, uint8_t *into, size_t size, int32_t wait_ms) {
   struct pollfd in = { 0, POLLIN, 0 };
-  if (poll(&in, 1, wait_ms) <= 0) return 0; // nothing came in that time
+  if (poll(&in, 1, wait_ms) <= 0) return 0; // nothing arrived within wait_ms
   ssize_t count = read(0, into, size);
   ended = count <= 0;
-  return ended ? -1 : (int)count; // below 0: the stream closed
+  return ended ? -1 : (int)count; // a negative value means the stream closed
 }
 
 static void put(ether_stream *stream, const uint8_t *bytes, size_t length) {
@@ -38,7 +38,7 @@ static void put(ether_stream *stream, const uint8_t *bytes, size_t length) {
 }
 ```
 
-One that exposes an action, `hello`, under the name `greeter`:
+The first exposes an action, `hello`, under the name `greeter`:
 
 ```c
 static portal_code hello(const portal_event *call, portal_writer *answer, const void *context) {
@@ -60,7 +60,7 @@ int main(void) {
 }
 ```
 
-One that exposes an env, `thermostat`, with a temperature to read and a target to read and set:
+The second exposes an env, `thermostat`, with a temperature that can be read and a target that can be read and set:
 
 ```c
 #define PORTAL_ENV_SHORT_NAMES
@@ -85,58 +85,58 @@ int main(void) {
 }
 ```
 
-A visitor that enters `thermostat` and calls `get` with the path `[]` is answered `{ "celsius": 18, "target": 21 }`, and `set` with `[["target"], 22]` changes the variable `target`. On a device the same program runs over its own ether, such as the Bluetooth LE one, with the device's own source of random bits.
+A visitor that enters `thermostat` and calls `get` with the path `[]` gets the reply `{ "celsius": 18, "target": 21 }`, and a call to `set` with `[["target"], 22]` changes the variable `target`. On a device, the same program runs over the device's own ether, such as the Bluetooth LE one, with the device's own source of random bits.
 
-## Who gets in
+## Access control
 
-Nobody, unless the program says so. The first function of the table, `allow`, is asked for every call into what the program exposes, entering first, and answers whether that caller may make that call. `portal_anyone` lets everyone in, and the two programs above name it on purpose. A program that gives no `allow`, `ETHER_API(NULL, arc4random)`, exposes to nobody: every call into what it exposes is answered `denied`.
+Nobody is accepted unless you allow it. The first function of the table, `allow`, is called for every call into what you expose, starting with the call that enters, and returns whether that caller may make that call. `portal_anyone` accepts everyone, and the two programs above use it on purpose. If you provide no `allow`, as in `ETHER_API(NULL, arc4random)`, nobody can enter: every call into what you expose is rejected with `denied`.
 
-## The limits a build sets
+## Build-time limits
 
-Each is set with `-D`, the same for every file of the build.
+Set each one with `-D`, with the same value for every file of the build.
 
-| Limit | Default | What it bounds |
+| Limit | Default | Description |
 | --- | --- | --- |
-| `PORTAL_MAX_EXPOSED` | 2 | Names one core exposes at once |
-| `PORTAL_MAX_CONNECTIONS` | 4 | Connections at once, hosted and entered together |
+| `PORTAL_MAX_EXPOSED` | 2 | Names one core can expose at the same time |
+| `PORTAL_MAX_CONNECTIONS` | 4 | Connections at the same time, hosted and entered combined |
 | `PORTAL_FRAME_SIZE` | 256 | The largest frame a core sends |
-| `PORTAL_QUEUE_SIZE` | `PORTAL_FRAME_SIZE` | Bytes of calls and replies not confirmed yet, per connection |
-| `PORTAL_ID_SIZE` | 36 | The longest visitor id a core holds; by default the wire's bound. An id is 1 to 36 characters, each one byte from `!` to `~` |
+| `PORTAL_QUEUE_SIZE` | `PORTAL_FRAME_SIZE` | Bytes of unacknowledged calls and replies, per connection |
+| `PORTAL_ID_SIZE` | 36 | The longest visitor id a core can store; by default the longest id the frames allow. An id is 1 to 36 characters, each a single byte from `!` to `~` |
 | `PORTAL_QUIET_TICKS` | 8 | Calls of `portal_tick` without a frame from a visitor, after which its connection is quiet |
-| `PORTAL_ENV_MAX_INPUTS` | 8 | The most values an env's function takes |
-| `ETHER_BLE_MAX_LINKS` | 1 | Bluetooth connections served at once |
-| `ETHER_BLE_FRAME_SIZE` | 512 | The largest frame the Bluetooth LE ether takes |
+| `PORTAL_ENV_MAX_INPUTS` | 8 | The maximum number of values an env function takes as input |
+| `ETHER_BLE_MAX_LINKS` | 1 | Bluetooth connections served at the same time |
+| `ETHER_BLE_FRAME_SIZE` | 512 | The largest frame the Bluetooth LE ether accepts |
 | `ETHER_BLE_PACKET_SIZE` | 244 | The largest packet it sends |
-| `ETHER_BLE_MAX_WAITING` | 8 | Packets that wait for the core's thread, in the Zephyr port |
+| `ETHER_BLE_MAX_WAITING` | 8 | Packets that can wait for the core's thread, in the Zephyr port |
 
-At the defaults one core takes 1,672 bytes of RAM, and its code is 6,936 bytes on a Cortex-M33.
+With the defaults, one core uses 1,672 bytes of RAM, and its code is 6,936 bytes on a Cortex-M33.
 
 ## Build and test
 
-`make test` holds the core to the paradigm's cases, so [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm) has to stand beside this one, as `../portals-paradigm`, or in the folder named with `PARADIGM=`.
+`make test` tests the core against the paradigm's test cases, so [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm) must be next to this one, as `../portals-paradigm`, or in the folder you specify with `PARADIGM=`.
 
 ```sh
-make test    # the tests of every library, under the memory checkers
+make test    # runs the tests of every library, under the sanitizers
 make clean
 ```
 
-Each folder has the same two for itself, and `core`, `ether` and `ether-ble` also `make size`, which builds for a Cortex-M33 and needs a clang that has ARM targets. The tests need a C compiler and make. The built files go to each folder's `build/`, or to a folder for each library inside the one named with `BUILD=`. The frames are the paradigm's, version 1, and the cases are read from its `examples.txt`.
+Each folder has the same two targets for its own library, and `core`, `ether` and `ether-ble` also have `make size`, which builds for a Cortex-M33 and needs a clang with ARM targets. The tests need a C compiler and make. Build output goes to each folder's `build/`, or, with `BUILD=`, to one folder per library inside the folder you specify. The frames are those of the paradigm, version 1, and the test cases are read from its `examples.txt`.
 
-## Which files a project takes
+## Adding it to your build
 
-| For | Add to the build | Include |
+| Feature | Add to the build | Include |
 | --- | --- | --- |
 | Exposing and entering | `core/src/portals.c`, `core/src/cbor.c` | `portals.h` |
-| An env | and `env/src/portals_env.c` | `portals_env.h` |
-| An ether | and `ether/src/ether.c` | `ether.h` |
-| The stream ether | and `ether/src/ether-stream.c` | `ether-stream.h` |
-| Bluetooth LE | and `ether-ble/src/ether-ble.c` | `ether-ble.h` |
-| Bluetooth LE on Zephyr | and `ether-ble/zephyr/ether-ble-zephyr.c` | `ether-ble-zephyr.h` |
+| An env | The files for exposing and entering, and `env/src/portals_env.c` | `portals_env.h` |
+| An ether | The files for exposing and entering, and `ether/src/ether.c` | `ether.h` |
+| The stream ether | The files for an ether, and `ether/src/ether-stream.c` | `ether-stream.h` |
+| Bluetooth LE | The files for an ether, and `ether-ble/src/ether-ble.c` | `ether-ble.h` |
+| Bluetooth LE on Zephyr | The files for Bluetooth LE, and `ether-ble/zephyr/ether-ble-zephyr.c` | `ether-ble-zephyr.h` |
 
-Each library's `src` folder goes on the include path, and `ether-ble/zephyr` with the Zephyr port. It is C99, and of the C library the core needs only `memcpy`, `memmove`, `memcmp` and `strlen`. An env alone, with nothing of the core's connections, takes only `core/src/cbor.c` beside it.
+Add each library's `src` folder to the include path, and also `ether-ble/zephyr` for the Zephyr port. The code is C99, and from the C library the core needs only `memcpy`, `memmove`, `memcmp` and `strlen`. An env on its own, without the core's connections, needs only `core/src/cbor.c` alongside `env/src/portals_env.c`.
 
 ## Licence
 
-MIT, in [LICENSE](LICENSE). Every source file says so in its first two lines.
+MIT, see [LICENSE](LICENSE). Every source file states this in its first two lines.
 
-The licence does not give the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) says when a program may say it complies with CEIL Portals.
+The licence does not grant the right to use the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) explains when a program may state that it complies with CEIL Portals.

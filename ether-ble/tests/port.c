@@ -1,12 +1,11 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the Zephyr port against the stand-ins in tests/zephyr. The device is the port's BLE ether, plugged into a
-// core that exposes "lamp", and the visitor is the BLE ether over a made-up stack, as in tests/ends.c. The program
-// does what Zephyr would: it hands a visitor's packets to the write callback of the service's `input`, ends a
-// connection through the callbacks the port registered, and steps the device's loop by hand. This shows the
-// port's logic, not its fit to Zephyr, with which it has not been built. Each thing checked is one line. It ends
-// with 1 when one is not right.
+// Tests the Zephyr port against the stubs in tests/zephyr. The device is the port's BLE ether, plugged into a
+// core that exposes "lamp", and the visitor is the BLE ether over a fake stack, as in tests/ends.c. The program
+// does what Zephyr would: it passes a visitor's packets to the write callback of the service's `input`, ends a
+// connection through the callbacks the port registered, and steps the device's loop by hand. This tests the
+// port's logic, not its compatibility with Zephyr. Each test prints one line. It exits with 1 if any test fails.
 #include "ether-ble-zephyr.h"
 #include "try.h"
 #include <errno.h>
@@ -23,8 +22,8 @@ static ether *device_ether;
 
 static struct bt_conn *conns[CONFIG_BT_MAX_CONN];
 static const struct bt_gatt_attr *input, *output;
-static bool nomem;              // the next notification answers -ENOMEM
-static unsigned tries, refused; // notifications asked for, and writes the port refused
+static bool nomem;              // the next notification returns -ENOMEM
+static unsigned tries, refused; // notifications requested, and writes the port rejected
 static bool kept;               // a reference to a connection was kept after a step
 
 // What the stack would do with a notification: the packet goes to the visitor, on the link of its connection.
@@ -45,7 +44,7 @@ static void drain(void) {
   kept = kept || standin_refs;
 }
 
-// A visitor's packet, written to `input` without response, as Zephyr hands it on.
+// A visitor's packet, written to `input` without response, as Zephyr passes it on.
 static ssize_t write_input(const packet *p) {
   ssize_t result = input->write(conns[p->link - 1], input, p->bytes, (uint16_t)p->size, 0, BT_GATT_WRITE_FLAG_CMD);
   refused += result < 0;
@@ -70,7 +69,7 @@ static void connect_at(uint8_t index, uint16_t mtu) {
   visitor_side.room = mtu - 3u;
 }
 
-// The connection at an index ends: the stack tells the port, and the visitor's stack tells the visitor.
+// The connection at an index ends: the stack notifies the port, and the visitor's stack notifies the visitor.
 static void disconnect_at(uint8_t index) {
   clear(&to_device, index + 1u);
   clear(&to_visitor, index + 1u);
@@ -174,7 +173,7 @@ int main(void) {
 
   nomem = true;
   tries = 0;
-  ask(0, visit, "echo", some(0, 100)); // the answer takes 8 packets at an MTU of 23
+  ask(0, visit, "echo", some(0, 100)); // the reply takes 8 packets at an MTU of 23
   ether_step(visitor_ether, 1000);
   while (device_moves()) continue;
   bool given_up = tries == 1 && !to_visitor.count;
@@ -188,11 +187,11 @@ int main(void) {
 
   ask(0, visit, "echo", some(0, 400));
   ether_step(visitor_ether, 1000);
-  while (next_packet(&to_device, &p)) write_input(&p); // the queue takes what it takes
+  while (next_packet(&to_device, &p)) write_input(&p); // the queue accepts what fits
   closed = closes;
-  standin_disconnect(conns[0]); // this end takes a place kept for the ends
+  standin_disconnect(conns[0]); // this end takes a slot reserved for the ends
   connect_at(1, 23);
-  standin_disconnect(conns[1]); // and this one the last place
+  standin_disconnect(conns[1]); // and this one the last slot
   connect_at(0, 23);
   standin_disconnect(conns[0]); // and this one finds none
   uint32_t waiting = k_msgq_num_used_get(&ether_ble_zephyr_waiting);

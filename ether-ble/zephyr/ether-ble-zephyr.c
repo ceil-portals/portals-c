@@ -3,7 +3,7 @@
 
 // The Bluetooth LE ether on Zephyr: the stack under ether-ble.h. Bluetooth's own thread only queues what
 // arrives: a packet a visitor wrote, or the end of a connection. The core's thread takes them one at a time in
-// `receive`, and its frames leave as notifications. A link is a connection's index plus one.
+// `receive`, and its frames are sent as notifications. A link is a connection's index plus one.
 #include "ether-ble-zephyr.h"
 #include <zephyr/bluetooth/att.h>
 #include <zephyr/bluetooth/conn.h>
@@ -12,14 +12,14 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/kernel.h>
 
-// Something Bluetooth brought, waiting for the core's thread.
+// An item that arrived from Bluetooth, waiting for the core's thread.
 struct item {
   uint32_t link;
-  uint16_t size;                              // 0: the connection ended
+  uint16_t size;                              // 0 if the connection ended
   uint8_t packet[CONFIG_BT_L2CAP_TX_MTU - 3]; // the longest value a write can carry in this build
 };
 
-// CONFIG_BT_MAX_CONN places of the queue are kept for the ends: this line does not compile when none is left.
+// CONFIG_BT_MAX_CONN slots of the queue are reserved for the ends: this line does not compile if none is left.
 typedef char places[ETHER_BLE_MAX_WAITING > CONFIG_BT_MAX_CONN ? 1 : -1];
 
 K_MSGQ_DEFINE(ether_ble_zephyr_waiting, sizeof(struct item), ETHER_BLE_MAX_WAITING, 4);
@@ -53,7 +53,7 @@ BT_GATT_SERVICE_DEFINE(ether_ble_zephyr_service, BT_GATT_PRIMARY_SERVICE(BT_UUID
 
 enum { OUTPUT = 4 }; // the value of `output`, among the attributes
 
-// The end goes into the queue after the connection's packets. When no place is left, the packets give way.
+// The end goes into the queue after the connection's packets. If the queue is full, it is emptied first.
 static void disconnected(struct bt_conn *conn, uint8_t reason) {
   static struct item end;
   (void)reason;
@@ -69,7 +69,7 @@ BT_CONN_CB_DEFINE(ether_ble_zephyr_connections) = { .disconnected = disconnected
 
 // ───────────────────────────── the core's thread ─────────────────────────────
 
-// The connection behind a link, with a reference that the caller gives back. NULL: it is not there.
+// Returns the connection behind a link, with a reference that the caller must release, or NULL if there is none.
 struct found {
   uint32_t link;
   struct bt_conn *conn;
@@ -92,8 +92,8 @@ static size_t room(ether_ble *ble, uint32_t link) {
   return mtu > 3 ? mtu - 3u : 0;
 }
 
-// One notification. Zephyr keeps a thread of its own, as the core's is, waiting until it has a buffer. An
-// error gives the frame up, and the core says it again later.
+// Sends one notification. In a dedicated thread, such as the core's, Zephyr waits until it has a buffer. An
+// error drops the frame, and the core resends it later.
 static bool notify(ether_ble *ble, uint32_t link, const uint8_t *packet, size_t size) {
   struct bt_conn *conn = connection(link);
   bool sent = conn && !bt_gatt_notify(conn, &ether_ble_zephyr_service.attrs[OUTPUT], packet, (uint16_t)size);
@@ -102,7 +102,7 @@ static bool notify(ether_ble *ble, uint32_t link, const uint8_t *packet, size_t 
   return sent;
 }
 
-// The next item of the queue, which stays where it is until the next call.
+// Gets the next item of the queue, which stays in place until the next call.
 static bool receive(ether_ble *ble, uint32_t *link, const uint8_t **packet, size_t *size, int32_t wait_ms) {
   static struct item item;
   (void)ble;
@@ -114,7 +114,7 @@ static bool receive(ether_ble *ble, uint32_t *link, const uint8_t **packet, size
 }
 
 static const ether_ble_stack stack = { room, notify, receive };
-static ether_ble ble; // made when it is first asked for
+static ether_ble ble; // set up on the first call
 
 ether *ether_ble_zephyr(void) {
   return ble.stack ? &ble.base : ether_ble_init(&ble, &stack);

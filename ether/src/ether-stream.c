@@ -1,8 +1,8 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// The stream ether: frames behind their length in two bytes, over the program's `get` and `put`. ether-stream.h
-// says how it behaves.
+// The stream ether: frames prefixed with a 2-byte length, over the application's `get` and `put`. ether-stream.h
+// describes how it behaves.
 #include "ether-stream.h"
 
 static void stream_send(ether *e, uint32_t link, const uint8_t *frame, size_t length) {
@@ -14,8 +14,8 @@ static void stream_send(ether *e, uint32_t link, const uint8_t *frame, size_t le
   stream->put(stream, frame, length);
 }
 
-// The head is read into `head`, and the frame into `frame`. A frame longer than `frame` is read over its start, a
-// buffer at a time, and passed over.
+// The head is read into `head`, and the frame into `frame`. A frame longer than `frame` is read over the start
+// of the buffer, a buffer at a time, and skipped.
 static bool stream_poll(ether *e, int32_t wait_ms) {
   ether_stream *stream = (ether_stream *)e;
   for (bool arrived = false;; arrived = true) {

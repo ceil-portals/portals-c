@@ -1,8 +1,8 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// A stand-in for Zephyr's <zephyr/kernel.h>, for the tries on a desk computer: it is not Zephyr. It has what
-// zephyr/ether-ble-zephyr.c uses, in the shapes Zephyr gives it, and no threads.
+// A stub for Zephyr's <zephyr/kernel.h>, for the tests on a development machine: it is not Zephyr. It has what
+// zephyr/ether-ble-zephyr.c uses, with the same interfaces as in Zephyr, and no threads.
 #ifndef STANDIN_KERNEL_H
 #define STANDIN_KERNEL_H
 
@@ -32,7 +32,7 @@ void k_msgq_purge(struct k_msgq *msgq);
 
 uint32_t k_cycle_get_32(void);
 
-// For the tries: the clock's count, which goes up by one each time it is read.
+// For the tests: the cycle count, which goes up by one each time it is read.
 extern uint32_t standin_cycles;
 
 #endif

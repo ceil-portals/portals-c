@@ -1,8 +1,8 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// What the two tries share: the envs "lamp" and "freezer", their schemas, and values in a short form. Each try
-// is a program of its own that includes this once.
+// What the two tests share: the envs "lamp" and "freezer", their schemas, and a short notation for values. Each
+// test is a separate program that includes this once.
 #define PORTAL_ENV_SHORT_NAMES
 #include "portals_env.h"
 #include <stdio.h>
@@ -15,10 +15,10 @@ static const char *const codes[] = { "ok", "denied", "unknown", "failed", "gone"
 static bool on = true;
 static int32_t hue = 30;
 
-// Takes a hue from 0 to 359.
+// Accepts a hue from 0 to 359.
 static bool check_hue(int32_t degrees) { return degrees >= 0 && degrees <= 359; }
 
-// Turns the hue by a whole number of degrees, and answers the new hue.
+// Turns the hue by a number of degrees, which must not be negative, and returns the new hue.
 static portal_env_value spin(const portal_env_value *takes) {
   if (takes->number < 0) return portal_env_error(.reason = "it takes a whole number of degrees");
   hue = (hue + takes->number % 360) % 360;
@@ -33,7 +33,7 @@ PORTAL_ENV(lamp,
                                          .input = NUMBER(.unit = "°", .description = "the degrees to turn by"),
                                          .output = NUMBER(.unit = "°")))));
 
-// Its schema, 319 bytes, in the short form.
+// Its schema, 319 bytes, in the short notation.
 static const char schema[] = "{'type': 'object', 'children': [{'key': 'on', 'type': 'boolean', 'meta': {'writable': true}}, "
                              "{'key': 'model', 'type': 'string'}, {'key': 'color', 'type': 'object', 'children': ["
                              "{'key': 'hue', 'type': 'number', 'meta': {'unit': '°', 'writable': true}}, "
@@ -41,12 +41,12 @@ static const char schema[] = "{'type': 'object', 'children': [{'key': 'on', 'typ
                              "'input': {'type': 'number', 'meta': {'description': 'the degrees to turn by', 'unit': '°'}}, "
                              "'output': {'type': 'number', 'meta': {'unit': '°'}}}}]}]}";
 
-// ── the freezer: a number below 0, a text that is set, a function that takes an object, one that takes nothing ──
+// ── the freezer: a negative number, a string that is set, a function that takes an object, one that takes nothing ──
 
 static int32_t celsius = -18;
-static char label[8] = "peas"; // 7 bytes at most, and the zero after them
+static char label[8] = "peas"; // at most 7 bytes, and the terminating zero
 
-// Sets the temperature and the label at once, and answers the temperature.
+// Sets the temperature and the label together, and returns the temperature.
 static portal_env_value stock(const portal_env_value *takes) {
   if (takes[1].length >= sizeof label) return portal_env_error(.reason = "the label is too long");
   memcpy(label, takes[1].string, takes[1].length);
@@ -54,7 +54,7 @@ static portal_env_value stock(const portal_env_value *takes) {
   celsius = takes[0].number;
   return takes[0];
 }
-// Takes nothing, so it is handed nothing, whatever payload came.
+// Has no input, so it receives nothing, whatever payload arrived.
 static portal_env_value defrost(const portal_env_value *takes) {
   if (takes) return portal_env_error();
   celsius = 4;
@@ -68,7 +68,7 @@ PORTAL_ENV(freezer,
              .input = OBJECT(ROWS(NUMBER(.key = "celsius", .unit = "°C"), STRING(.key = "label"))), .output = NUMBER(.unit = "°C")),
     FUNCTION(.key = "defrost", .call = defrost));
 
-// Its schema, in the short form.
+// Its schema, in the short notation.
 static const char freezer_schema[] = "{'type': 'object', 'children': ["
                                      "{'key': 'celsius', 'type': 'number', 'meta': {'unit': '°C', 'writable': true}}, "
                                      "{'key': 'label', 'type': 'string', 'meta': {'writable': true}}, "
@@ -79,15 +79,15 @@ static const char freezer_schema[] = "{'type': 'object', 'children': ["
                                      "'output': {'type': 'number', 'meta': {'unit': '°C'}}}}, "
                                      "{'key': 'defrost', 'type': 'function'}]}";
 
-// ── values in a short form: [ ] a list, { } a map, 'text', whole numbers such as 5 and -5, true and false ──
-// The tries play the other side with these: they write and read the CBOR themselves.
+// ── a short notation for values: [ ] a list, { } a map, 'string', integers such as 5 and -5, true and false ──
+// The tests play the other side with these: they write and read the CBOR themselves.
 
 static const char *gap(const char *at) {
   while (*at == ' ' || *at == ',' || *at == ':') at++;
   return at;
 }
 
-// Writes the value the short form starts with, and returns what follows it.
+// Writes the value at the start of the short notation, and returns what follows it.
 static const char *build(const char *at, portal_writer *w) {
   at = gap(at);
   if (*at == '[' || *at == '{') {
@@ -111,16 +111,16 @@ static const char *build(const char *at, portal_writer *w) {
   char *end;
   bool negative = *at == '-';
   uint32_t number = (uint32_t)strtoul(at + negative, &end, 10);
-  portal_write(w, negative, negative ? number - 1 : number); // CBOR holds a negative n as -1 - n
-  if (end == at + negative) exit(3); // not a short form
+  portal_write(w, negative, negative ? number - 1 : number); // CBOR encodes a negative n as -1 - n
+  if (end == at + negative) exit(3); // not valid short notation
   return end;
 }
 
-// Every value of the short form, one after the other, written with `w`, a writer over a room of the caller's.
+// Every value of the short notation, one after the other, written with `w`, a writer over the caller's buffer.
 static portal_bytes made(const char *form, portal_writer w) {
   if (!form) return PORTAL_NONE;
   for (form = gap(form); *form; form = gap(form)) form = build(form, &w);
-  if (!portal_written(&w).at) exit(3); // a room of the try is too small
+  if (!portal_written(&w).at) exit(3); // a buffer of the test is too small
   return portal_written(&w);
 }
 

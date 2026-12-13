@@ -6,10 +6,11 @@ Portals lets one compute environment reach another: a browser page, a server, a 
 
 | Folder | Description |
 | --- | --- |
-| [`core`](core) | The portals core: frames, connections and calls. The other three libraries are built on it |
+| [`core`](core) | The portals core: frames, connections and calls. The other four libraries are built on it |
 | [`env`](env) | The env, the standard type for what you expose: named properties that are read with `get`, written with `set`, called with `call`, and described by `schema` |
 | [`ether`](ether) | The ether, which carries the frames: the interface every ether has, how to plug one into a core, and the stream ether, for a pipe or a serial port |
 | [`ether-ble`](ether-ble) | The Bluetooth LE ether, and its port for Zephyr |
+| [`packager-json`](packager-json) | The JSON packager: converts a frame between JSON text and the bytes that the core reads and writes, for an ether whose medium carries text |
 
 The README in each folder documents its complete API.
 
@@ -113,7 +114,7 @@ With the defaults, one core uses 1,672 bytes of RAM, and its code is 6,936 bytes
 
 ## Build and test
 
-`make test` tests the core against the paradigm's test cases, so [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm) must be next to this one, as `../portals-paradigm`, or in the folder you specify with `PARADIGM=`.
+`make test` tests the core and the JSON packager against the paradigm's test cases, so [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm) must be next to this one, as `../portals-paradigm`, or in the folder you specify with `PARADIGM=`.
 
 ```sh
 make test    # runs the tests of every library, under the sanitizers
@@ -132,8 +133,9 @@ Each folder has the same two targets for its own library, and `core`, `ether` an
 | The stream ether | The files for an ether, and `ether/src/ether-stream.c` | `ether-stream.h` |
 | Bluetooth LE | The files for an ether, and `ether-ble/src/ether-ble.c` | `ether-ble.h` |
 | Bluetooth LE on Zephyr | The files for Bluetooth LE, and `ether-ble/zephyr/ether-ble-zephyr.c` | `ether-ble-zephyr.h` |
+| Frames as JSON text, for an ether whose medium carries text | The files for exposing and entering, and `packager-json/src/portals_json.c` | `portals_json.h` |
 
-Add each library's `src` folder to the include path, and also `ether-ble/zephyr` for the Zephyr port. The code is C99, and from the C library the core needs only `memcpy`, `memmove`, `memcmp` and `strlen`. An env on its own, without the core's connections, needs only `core/src/cbor.c` alongside `env/src/portals_env.c`.
+Add each library's `src` folder to the include path, and also `ether-ble/zephyr` for the Zephyr port. The code is C99, and from the C library the core needs only `memcpy`, `memmove`, `memcmp` and `strlen`. The JSON packager also needs `strtod` and `snprintf`. An env on its own, without the core's connections, needs only `core/src/cbor.c` alongside `env/src/portals_env.c`.
 
 ## Licence
 

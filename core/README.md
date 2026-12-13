@@ -206,7 +206,7 @@ The library also builds without warnings for Cortex-M0+, Cortex-M4, big-endian A
 
 ## Limitations
 
-- It comes with one packager, for CBOR. The core reads and writes a frame only through the table's `unpack` and `pack`, so if you want your frames in another format, such as JSON, write those two and set them in place of `PORTAL_CBOR`. `src/portals.h` describes what each one does.
+- It comes with one packager for the core's table, the CBOR packager. The core reads and writes a frame only through the table's `unpack` and `pack`, so if you want the core itself to read and write another format, write those two functions and set them in place of `PORTAL_CBOR`. `src/portals.h` describes what each one does. The JSON packager in `../packager-json` is used by an ether, and replaces nothing in the table.
 - Nothing expires on a timer. A visitor that disappears keeps its slot until you end that connection, or until a new visitor finds no free slot. Then a connection that has received nothing from its visitor for `PORTAL_QUIET_TICKS` calls of `portal_tick` ends with `gone` and gives up its slot.
 - It does not enter again automatically after a connection ends with `gone`.
 - The errors that the core sends itself, such as `denied`, `unknown` and `failed`, carry their code, and most carry no message. The message that an action writes with its error is sent.

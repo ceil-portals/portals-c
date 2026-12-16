@@ -1,12 +1,12 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// What the two tries of the BLE ether share: "lamp", which a device exposes, a visitor that enters it, and the air
-// between them. The visitor is the BLE ether over a made-up stack, whose `send` puts a packet in a list and
-// whose `receive` takes the next one from the list the other side fills. Each side runs the loop of ether.h,
-// ether_step, a step at a time, when something waits for it, and both do when the air is empty and something is
-// still waited for. Each try says how its device takes a step: `device_moves` when the air holds something for
-// it, `device_rests` when it does not. Each try is a program of its own that includes this once.
+// What the two tests of the BLE ether share: "lamp", which a device exposes, a visitor that enters it, and the air
+// between them. The visitor is the BLE ether over a fake stack, whose `send` puts a packet in a list and whose
+// `receive` takes the next one from the list the other side fills. Each side runs the loop of ether.h,
+// ether_step, one step at a time, when something is waiting for it, and both do when the air is empty and
+// something is still awaited. Each test defines how its device takes a step: `device_moves` when the air holds
+// something for it, `device_rests` when it does not. Each test is a separate program that includes this once.
 #include "ether-ble.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -44,20 +44,21 @@ typedef struct {
 typedef struct {
   packet packets[512];
   size_t count;
-  uint32_t last;     // the link served last: the next packet is of another link when one waits, so links mix
-  unsigned switches; // packets that came after a packet of another link
+  uint32_t last;     // the link served last: the next packet is from another link if one is waiting, so links mix
+  unsigned switches; // packets that arrived after a packet of another link
 } air;
 
 static air to_device, to_visitor;
 
 static void post(air *a, uint32_t link, const uint8_t *bytes, size_t size) {
-  if (a->count == sizeof a->packets / sizeof *a->packets || size > ETHER_BLE_PACKET_SIZE) exit(3); // the air of the try is too small
+  if (a->count == sizeof a->packets / sizeof *a->packets || size > ETHER_BLE_PACKET_SIZE) exit(3); // the test's air is too small
   a->packets[a->count] = (packet){ link, size, { 0 } };
   if (size) memcpy(a->packets[a->count].bytes, bytes, size);
   a->count++;
 }
 
-// The oldest packet of a link other than the one served last, or else the oldest. False: none waits.
+// Takes the oldest packet of a link other than the one served last, or else the oldest. Returns false if none is
+// waiting.
 static bool next_packet(air *a, packet *p) {
   size_t at = 0;
   if (!a->count) return false;
@@ -71,7 +72,7 @@ static bool next_packet(air *a, packet *p) {
   return true;
 }
 
-// The packets of a link that ended are gone.
+// Removes the packets of a link that ended.
 static void clear(air *a, uint32_t link) {
   size_t kept = 0;
   for (size_t i = 0; i < a->count; i++)
@@ -79,17 +80,17 @@ static void clear(air *a, uint32_t link) {
   a->count = kept;
 }
 
-// ── the made-up stack ────────────────────────────────────────────────────────
+// ── the fake stack ───────────────────────────────────────────────────────────
 
-// One side's: what `room` answers, what becomes of the packets `send` is given, and where `receive` takes from.
+// One side's stack: what `room` returns, what happens to the packets passed to `send`, and where `receive` reads from.
 typedef struct {
   air *from, *to; // what it receives, and where its packets go
   size_t room;
-  unsigned lose;  // every lose-th packet is lost on the way. 0: none is
-  unsigned fail;  // `send` answers false for the fail-th packet from now. 0: never
-  unsigned sent;  // the packets `send` was given
-  uint32_t copy;  // every packet of link 1 also goes on this link. 0: none does
-  packet taken;   // what `receive` answered last, which stays until the next call
+  unsigned lose;  // every lose-th packet is lost on the way, or none if 0
+  unsigned fail;  // `send` returns false for the fail-th packet from now, or never if 0
+  unsigned sent;  // the packets passed to `send`
+  uint32_t copy;  // every packet of link 1 is also sent on this link, or none if 0
+  packet taken;   // what `receive` returned last, which stays until the next call
 } made_up;
 
 static size_t made_up_room(ether_ble *ble, uint32_t link) {
@@ -117,7 +118,7 @@ static const ether_ble_stack made_up_stack = { made_up_room, made_up_send, made_
 
 // ── the cores ────────────────────────────────────────────────────────────────
 
-static uint32_t random32(void) { // enough for a try, not for a device
+static uint32_t random32(void) { // good enough for a test, not for a device
   static uint32_t seed = 2463534242u;
   seed ^= seed << 13;
   seed ^= seed >> 17;
@@ -126,12 +127,12 @@ static uint32_t random32(void) { // enough for a try, not for a device
 }
 static const portal_api api = ETHER_API(portal_anyone, random32);
 
-// ── what the device exposes: "lamp", with `echo`, which answers its payload, and `hello`, which answers a text ──
+// ── what the device exposes: "lamp", with `echo`, which returns its payload, and `hello`, which returns a string ──
 
-static const uint8_t hello[] = { 0x65, 'h', 'e', 'l', 'l', 'o' }; // the text "hello", packed
+static const uint8_t hello[] = { 0x65, 'h', 'e', 'l', 'l', 'o' }; // the string "hello", packed
 
-// What the device's handle was told: visitors that came in, connections that closed, and the latest close's code
-// and message. And how often the lamp's actions served a call.
+// What the device's handle callback received: the number of visitor connections that opened and that ended, and
+// the latest close's code and message. Also how often the lamp's actions served a call.
 static unsigned served, opens, closes;
 static portal_code closed_with;
 static char closed_saying[64];
@@ -150,7 +151,7 @@ static portal_code greet(const portal_event *call, portal_writer *answer, const 
 }
 static const portal_action lamp_actions[] = { { "echo", echo }, { "hello", greet } };
 
-// What @describe answers, packed by hand: { "id": "lamp", "description": "a lamp", "actions": { "echo": {}, "hello": {} } }
+// What @describe returns, packed by hand: { "id": "lamp", "description": "a lamp", "actions": { "echo": {}, "hello": {} } }
 static portal_bytes about(void) {
   static const char *const said[] = { "id", "lamp", "description", "a lamp", "actions" };
   static uint8_t room[64];
@@ -177,9 +178,9 @@ static void serve(const portal_event *event, portals_core *core) {
 
 // ── the visitor ──────────────────────────────────────────────────────────────
 
-// A call of the visitor's, and what came back for it.
+// A call made by the visitor, and its reply.
 typedef struct {
-  uint32_t connection, index; // index 0: no call is waited for
+  uint32_t connection, index; // index 0: no call is awaited
   unsigned replies;
   portal_code code;
   size_t length;
@@ -213,7 +214,7 @@ static void hear(const portal_event *event, portals_core *core) {
 static portals_core visitor;
 static made_up visitor_side = { .from = &to_visitor, .to = &to_device, .room = 20 };
 static ether_ble visitor_ble;
-static ether *visitor_ether; // the visitor's BLE ether, made by start
+static ether *visitor_ether; // the visitor's BLE ether, set up by start
 
 static uint8_t pattern[600]; // the bytes of the payloads
 
@@ -221,8 +222,8 @@ static portal_bytes some(size_t from, size_t length) {
   return (portal_bytes){ pattern + from, length };
 }
 
-// Before anything else: the payloads' bytes, and the visitor's ether over its stack, plugged into its core. False:
-// the table is not whole.
+// Before anything else: the payloads' bytes, and the visitor's ether over its stack, plugged into its core.
+// Returns false if the table is not complete.
 static bool start(void) {
   for (size_t i = 0; i < sizeof pattern; i++) pattern[i] = (uint8_t)(i * 7 + 3);
   visitor_ether = ether_ble_init(&visitor_ble, &made_up_stack);
@@ -236,7 +237,7 @@ static bool waits(void) {
   return entering[0] || entering[1] || (calls[0].index && !calls[0].replies) || (calls[1].index && !calls[1].replies);
 }
 
-// Enters "lamp" through a link, as visit `slot`. The loop sends what it says.
+// Enters "lamp" through a link, as visit `slot`. The loop sends what it queues.
 static uint32_t enter(size_t slot, uint32_t link) {
   return entering[slot] = portal_enter(&visitor, "lamp", link);
 }
@@ -246,7 +247,7 @@ static void ask(size_t slot, uint32_t connection, const char *method, portal_byt
   calls[slot] = (awaited){ connection, portal_call(&visitor, connection, method, payload), 0, PORTAL_OK, 0, { 0 } };
 }
 
-// Call `slot` came back once, with this code and body.
+// Returns true if call `slot` got exactly one reply, with this code and body.
 static bool answered(size_t slot, portal_code code, portal_bytes body) {
   const awaited *a = &calls[slot];
   return a->index && a->replies == 1 && a->code == code && a->length == body.length && (!body.length || !memcmp(a->body, body.at, body.length));
@@ -257,9 +258,9 @@ static bool answered(size_t slot, portal_code code, portal_bytes body) {
 static bool device_moves(void);
 static void device_rests(void);
 
-// Steps each side whose air holds something, until the air is empty and the visitor waits for nothing. While
-// the air is empty and something is still waited for, both sides step with nothing arriving, at most `rests`
-// times. False: something is still waited for.
+// Steps each side whose air holds something, until the air is empty and the visitor is waiting for nothing.
+// While the air is empty and something is still awaited, both sides step with nothing arriving, at most `rests`
+// times. Returns false if something is still awaited.
 static bool settle(int rests) {
   for (long moves = 0; moves < 200000; moves++) {
     bool moved = device_moves();
@@ -277,7 +278,7 @@ static bool settle(int rests) {
 }
 
 // Enters through a link, then calls @describe, `hello`, and `echo` with a payload of each size. Returns the visit
-// when it opened and each call came back once, as it should. 0: something did not.
+// if it opened and each call got exactly one reply, with the expected code and body, or 0 otherwise.
 static uint32_t visit_and_call(uint32_t link, const size_t *sizes, size_t count) {
   unsigned opened = visitor_opens;
   uint32_t visit = enter(0, link);

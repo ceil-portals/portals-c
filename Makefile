@@ -1,12 +1,13 @@
-# Portals in C: the checks of every library, each by its own Makefile.
+# Portals in C: runs the tests of every library, each through its own Makefile.
 #
-#   make test     the tests of core, env, ether and ether-ble, one library after the other
+#   make test     runs the tests of core, env, ether, ether-ble and packager-json, one library after another
 #   make clean    cleans them all
 #
-#   BUILD=dir     where the built files go: a folder for each library inside it (default: each library's build)
-#   PARADIGM=dir  the folder of the paradigm's examples.txt, for the core's test (default: ../portals-paradigm)
+#   BUILD=dir     where build output goes: one folder per library inside dir (default: each library's build)
+#   PARADIGM=dir  the folder of the paradigm's examples.txt, for the tests of core and packager-json
+#                 (default: ../portals-paradigm)
 
-LIBRARIES = core env ether ether-ble
+LIBRARIES = core env ether ether-ble packager-json
 
 test clean:
 	@for library in $(LIBRARIES); do echo "$$library"; \

@@ -1,15 +1,15 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the BLE ether end to end: two cores in one program, each plugged into its own BLE ether over a made-up
-// stack. The device exposes "lamp", and the visitor enters it. Each thing checked is one line. It ends with 1
-// when one is not right.
+// Tests the BLE ether end to end: two cores in one program, each plugged into its own BLE ether over a fake
+// stack. The device exposes "lamp", and the visitor enters it. Each test prints one line. It exits with 1 if any
+// test fails.
 #include "try.h"
 
 static portals_core device;
 static made_up device_side = { .from = &to_device, .to = &to_visitor, .room = 20 };
 static ether_ble device_ble;
-static ether *device_ether; // the device's BLE ether, made first in main
+static ether *device_ether; // the device's BLE ether, set up first in main
 
 static bool device_moves(void) {
   if (!to_device.count) return false;
@@ -20,7 +20,7 @@ static void device_rests(void) {
   ether_step(device_ether, 1000);
 }
 
-// The Bluetooth connection of a link ends: its packets in the air are gone, and each side's stack says so.
+// The Bluetooth connection of a link ends: its packets in the air are lost, and each side's stack reports it.
 static void hang_up(uint32_t link) {
   clear(&to_device, link);
   clear(&to_visitor, link);
@@ -29,7 +29,7 @@ static void hang_up(uint32_t link) {
   settle(0);
 }
 
-// No connection of the device is on the link.
+// Returns true if no connection of the device is on the link.
 static bool none_on(uint32_t link) {
   for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
     const portal_connection *c = &getFromState(&device, connections)[i];
@@ -38,7 +38,7 @@ static bool none_on(uint32_t link) {
   return true;
 }
 
-// The device's ether holds no place for a link.
+// Returns true if the device's ether holds no slot for a link.
 static bool no_place(void) {
   for (size_t i = 0; i < ETHER_BLE_MAX_LINKS; i++)
     if (device_ble.links[i]) return false;
@@ -46,7 +46,7 @@ static bool no_place(void) {
 }
 
 // A visit through link 1 while the device listens for nothing: what it sends is dropped there, nothing is
-// handed on, and nothing answers. The visitor then leaves.
+// passed on, and nothing replies. The visitor then leaves.
 static bool unheard(void) {
   unsigned sent = device_side.sent;
   uint32_t visit = enter(0, 1);
@@ -120,7 +120,7 @@ int main(void) {
   check(visit && cut_short && again, "`send` answering false at the second packet of a frame, on each side: nothing more of the frame is sent, "
                                      "and it comes again");
 
-  visitor_side.room = 4; // 3 bytes of the frame a packet: 384 bytes at most
+  visitor_side.room = 4; // 3 bytes of the frame per packet: 384 bytes at most
   sent = visitor_side.sent;
   ask(0, visit, "echo", some(0, 400));
   ether_step(visitor_ether, 1000);
@@ -130,7 +130,7 @@ int main(void) {
         "a frame that needs more than 128 packets: no packet of it leaves, and at a room that holds it the call is answered");
 
   unsigned before = served;
-  ask(0, visit, "echo", some(0, 600)); // a frame of about 650 bytes, where the device takes 512
+  ask(0, visit, "echo", some(0, 600)); // a frame of about 650 bytes, where the device accepts 512
   bool dropped = !settle(5) && served == before && !calls[0].replies;
   calls[0].index = 0;
   portal_leave(&visitor, visit);
@@ -167,7 +167,7 @@ int main(void) {
   hang_up(1);
   before = served;
   sent = device_side.sent;
-  to_device = rest; // the rest of that frame, on the link taken again
+  to_device = rest; // the rest of that frame, on the same link, connected again
   while (device_moves()) continue;
   check(visit && served == before && device_side.sent == sent && visit_and_call(1, one_byte, 1),
         "a frame half joined when the link ended does not join with what comes next on that link; a new visit there is answered");

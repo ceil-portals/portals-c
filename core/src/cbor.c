@@ -1,35 +1,36 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// The binary packager: the frames written as CBOR lists in a fixed order. It is the one part of the
-// library that knows the layout. It reads a frame where it arrived, one piece at a time, and copies
-// nothing out of it.
+// The binary packager: the frames written as CBOR lists in a fixed order. It is the only part of the
+// library that knows the layout. It reads a frame in place, where it arrived, one piece at a time, and
+// copies nothing out of it.
 //
 // THE WIRE
 //
-// The first item says which frame it is.
+// The first item identifies the kind of frame.
 //
 //   A connection frame         [0, from, to, sync, [entry, ...]]
-//   The connection is over     [3, from, to, code, message?]
+//   The connection has ended   [3, from, to, code, message?]
 //
 //   An entry that calls        [index, name, payload?]
 //   An entry that replies      [index, reply, code, body?]
 //
-//   - Ids, names and messages are text. An id is 1 to 36 visible ASCII characters, each one byte from
-//     ! to ~ (portal_is_id). Indexes, sync and codes are whole numbers up to 4294967295.
-//   - A code of 0 is a value, and its body is the payload. Any other code is an error (1 denied,
-//     2 unknown, 3 failed, 4 gone, 5 timeout), and its body is the message, as text. A code above 5
-//     is read as failed, and so is a code of 0, or none, in the ended frame. A reply with code 0 and
-//     no body carries nothing, like the reply to `@enter`.
-//   - A payload is any CBOR value, wrapped as a byte string. Each entry is wrapped as a byte string
-//     too. So every part states its length in bytes: stepping over one is a single jump, and the
-//     packager never reads into a payload.
-//   - A call's second item is text and a reply's is a number. That is how the two are told apart.
-//   - Items after the ones named here are ignored, in a frame and in an entry.
-//   - A frame that is not a list starting with 0 or 3, with a `from` and a `to` that are ids, gives no
-//     piece.
+//   - Ids, names and messages are text strings. An id is 1 to 36 visible ASCII characters, each a single
+//     byte from ! to ~ (portal_is_id). Indexes, sync and codes are unsigned integers up to 4294967295.
+//   - A code of 0 means a value, and its body is the payload. Any other code is an error (1 denied,
+//     2 unknown, 3 failed, 4 gone, 5 timeout), and its body is the message, as a text string. A code
+//     above 5 is read as failed, and so is a code of 0, or a missing code, in the ended frame. A reply
+//     with code 0 and no body carries nothing, like the reply to `@enter`.
+//   - A payload is any CBOR value, wrapped in a byte string. Each entry is wrapped in a byte string
+//     too. So every part states its length in bytes: skipping one is a single jump, and the packager
+//     never reads inside a payload.
+//   - A call's second item is a text string and a reply's is a number. That is how the two are told
+//     apart.
+//   - Items after the ones listed here are ignored, in a frame and in an entry.
+//   - A frame that is not a list starting with 0 or 3, with a `from` and a `to` that are valid ids,
+//     produces no piece.
 //
-// How a connection begins. The visitor makes its id, and the host counts from a random number:
+// How a connection begins. The visitor makes its own id, and the host counts from a random index:
 //
 //   -> [0, "3a1a...", "sensor", 0,     [<[1, "@enter"]>]]
 //   <- [0, "sensor", "3a1a...", 1,     [<[40961, 1, 0]>]]
@@ -38,19 +39,20 @@
 //
 // THE PIECES
 //
-// unpack: the head gives PORTAL_PIECE_HEAD or PORTAL_PIECE_ENDED, and leaves the reader on the entries alone, so
-// that items after them are never read as entries. Each entry gives PORTAL_PIECE_CALL or PORTAL_PIECE_REPLY,
-// read over the head's piece. An entry whose index can be read gives it, whatever else is broken.
-// pack: an entry of mine is packed bare, and PORTAL_PIECE_PACKED wraps it as it joins a frame. The list of
-// entries states its length at the head, so PORTAL_PIECE_FOOT adds nothing.
+// When unpacking, the head produces PORTAL_PIECE_HEAD or PORTAL_PIECE_ENDED, and leaves the reader on the
+// entries only, so that items after them are never read as entries. Each entry produces PORTAL_PIECE_CALL or
+// PORTAL_PIECE_REPLY, read over the head's piece. An entry whose index can be read produces a piece with that
+// index, however broken the rest of it is.
+// When packing, an entry of this side is packed bare, and PORTAL_PIECE_PACKED wraps it as it joins a frame. The
+// list of entries states its length in its head, so PORTAL_PIECE_FOOT adds nothing.
 
 #include "portals.h"
 
-enum { CONNECTION = 0, ENDED = 3 }; // which frame: its first item
+enum { CONNECTION = 0, ENDED = 3 }; // the kind of frame, given by its first item
 
-// In this layout, 36 and 10 are the smallest frame and queue with which a core can let one visitor
-// in under a name of one byte, when the visitor's id is 16 bytes like the ones this library makes.
-// This line does not compile below them.
+// In this layout, 36 and 10 bytes are the smallest frame and queue with which a core can accept one visitor
+// under a name of one byte, when the visitor's id is 16 bytes, like the ids this library makes.
+// This line fails to compile below them.
 typedef char smallest[PORTAL_FRAME_SIZE >= 36 && PORTAL_QUEUE_SIZE >= 10 ? 1 : -1];
 
 // ───────────────────────────────── values ────────────────────────────────────
@@ -147,7 +149,7 @@ bool portal_cbor_unpack(portal_reader *r, portal_piece *p, portals_core *core) {
     p->sync = portal_read(r, PORTAL_UINT);
     p->count = portal_read(r, PORTAL_LIST);
     p->whole = r->at && items > 4;
-    portal_reader entries = *r; // the reader ends where the entries end, when that can be found
+    portal_reader entries = *r; // the reader ends where the entries end, if that can be determined
     for (uint32_t i = 0; i < p->count && entries.at; i++) portal_read_bytes(&entries, PORTAL_BYTES);
     if (entries.at) r->end = entries.at;
     return true;
@@ -166,7 +168,7 @@ bool portal_cbor_unpack(portal_reader *r, portal_piece *p, portals_core *core) {
   return true;
 }
 
-// Both frames start [which, from, to, ...].
+// Both kinds of frame start with [which, from, to, ...].
 static void frame(portal_writer *w, uint32_t items, uint32_t which, const portal_piece *p) {
   portal_write(w, PORTAL_LIST, items);
   portal_write(w, PORTAL_UINT, which);
@@ -201,7 +203,7 @@ bool portal_cbor_pack(portal_writer *w, const portal_piece *p, portals_core *cor
     portal_write(w, PORTAL_UINT, p->code);
     if (more) portal_write_bytes(w, p->code ? PORTAL_TEXT : PORTAL_BYTES, p->body);
     break;
-  case PORTAL_PIECE_PACKED: // an entry joins its frame wrapped as a byte string
+  case PORTAL_PIECE_PACKED: // an entry joins its frame wrapped in a byte string
     portal_write_bytes(w, PORTAL_BYTES, p->body);
     break;
   default: // PORTAL_PIECE_FOOT

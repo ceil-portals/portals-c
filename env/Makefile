@@ -1,8 +1,8 @@
-# The env in C: its two tries.
+# The env in C: its two tests.
 #
-#   make test     builds the two tries under the memory checkers, and runs them: the env by itself,
-#                 then the env and a visitor through the portals core. Then it makes sure that the
-#                 rows tests/alone.c holds for the compiler to refuse do not build
+#   make test     builds the two tests under the sanitizers, and runs them: the env on its own,
+#                 then the env and a visitor through the portals core. Then it checks that the rows
+#                 in tests/alone.c that the compiler must reject do not compile
 #   make clean
 #
 #   BUILD=dir     where the built files go (default: build)
@@ -11,8 +11,8 @@ BUILD ?= build
 C = ../core
 CHECKED = -std=c99 -Wall -Wextra -Wpedantic -Wconversion -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
 
-# tests/alone.c with -DREFUSE=n holds a row that must not build: each n here with a word that the compiler's error
-# about it names.
+# tests/alone.c with -DREFUSE=n holds a row that must not compile: each n here is paired with a word that the
+# compiler's error about that row must contain.
 REFUSED = 1:writable 2:call 3:incompatible
 
 test: $(BUILD)/alone $(BUILD)/try
@@ -26,12 +26,12 @@ test: $(BUILD)/alone $(BUILD)/try
 	  echo "  ok    alone.c with -DREFUSE=$$n does not build, and the compiler's error names $$word"; done
 	@echo "the compiler refuses each of the $(words $(REFUSED)) rows it has to refuse"
 
-# The env by itself: of the core, only its reader and writer.
+# The env on its own: only the core's reader and writer.
 $(BUILD)/alone: tests/alone.c tests/try.h src/portals_env.c src/portals_env.h $(C)/src/cbor.c $(C)/src/portals.h
 	@mkdir -p $(BUILD)
 	@$(CC) $(CHECKED) -Isrc -I$(C)/src $(C)/src/cbor.c src/portals_env.c tests/alone.c -o $@
 
-# The lamp's schema is 319 bytes: more than the default frame of 256 bytes holds.
+# The lamp's schema is 319 bytes, more than the default frame of 256 bytes can hold.
 $(BUILD)/try: tests/try.c tests/try.h src/portals_env.c src/portals_env.h $(C)/src/portals.c $(C)/src/cbor.c $(C)/src/portals.h
 	@mkdir -p $(BUILD)
 	@$(CC) $(CHECKED) -DPORTAL_FRAME_SIZE=512 -Isrc -I$(C)/src $(C)/src/portals.c $(C)/src/cbor.c src/portals_env.c tests/try.c -o $@

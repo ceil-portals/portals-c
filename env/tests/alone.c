@@ -1,21 +1,21 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the env by itself: the four functions of portals_env.h called on the lamp and the freezer of try.h and on
-// the envs below, whose values live in the program's own variables, in a program with nothing of the portals core
-// but its reader and writer. Each call is one line: what was asked, what came back, and whether that is what the
-// type says. It ends with 1 when one is not.
+// Tests the env on its own: the four functions of portals_env.h called on the lamp and the freezer of try.h and on
+// the envs below, whose values are stored in this program's own variables, in a program that has nothing of the
+// portals core except its reader and writer. Each call prints one line: the request, the result, and whether that
+// is what the type specifies. It exits with 1 if any result is not.
 #include "try.h"
 
 static int sets; // how many times a `.set` of the envs below ran
 
-// ── a function whose `.input` says more than the schema carries ──────────────
+// ── a function whose `.input` declares more than the schema carries ──────────
 // Its key and the `.writable` and `.set` of its row are not read, and as an object it lists its rows by their keys.
 PORTAL_ENV(palette,
     FUNCTION(.key = "mix", .call = spin,
              .input = OBJECT(.key = "unread", ROWS(NUMBER(.key = "red", .unit = "%", .writable = true, .set = check_hue)))));
 
-// ── a light: a boolean written to its variable after its `.set`, and a text given back ──
+// ── a light: a boolean written to its variable after its `.set`, and a string returned unchanged ──
 
 static bool pin; // the LED's pin, as set_led leaves it
 static bool led; // the value of the row "led"
@@ -33,27 +33,27 @@ PORTAL_ENV(light,
              .input = STRING(.description = "any text"), .output = STRING(.description = "any text")),
 );
 
-// ── a blinker: values in variables, fixed ones, and one it asks for each time ──
+// ── a blinker: values in variables, fixed ones, and one computed on each read ──
 
-static int32_t uptime; // in seconds, one more each time it is asked
+static int32_t uptime; // in seconds, one more each time it is read
 static int32_t period = 500, high = 30;
 
 static int32_t get_uptime(void) { return ++uptime; }
 
 PORTAL_ENV(blinker,
-    STRING(.key = "firmware", .value = "1.0.2"),                             // a fixed text: no function at all
+    STRING(.key = "firmware", .value = "1.0.2"),                             // a fixed string: no callback at all
     NUMBER(.key = "period", .at = &period, .writable = true, .unit = "ms"),  // in its variable, and the app may set it
-    NUMBER(.key = "uptime", .get = get_uptime, .unit = "s"),                 // only the device knows it: asked each time
+    NUMBER(.key = "uptime", .get = get_uptime, .unit = "s"),                 // only the device knows it: read each time
     OBJECT(.key = "limits", ROWS(NUMBER(.key = "low", .value = 5), NUMBER(.key = "high", .at = &high))),
 );
 
-// ── what can be set: the three defaults, and each line of the rule ──────────
+// ── what can be set: the three defaults, and each case of the rule ──────────
 
-static int32_t level = 3; // the program's own, behind `.get`
+static int32_t level = 3; // a variable of the test, read through `.get`
 static int32_t count, kept = 2;
 static bool lit;
 
-// Refuses a number below 1.
+// Rejects a number below 1.
 static bool positive(int32_t number) {
   sets++;
   return number > 0;
@@ -64,7 +64,7 @@ static bool set_level(int32_t number) {
   level = number;
   return true;
 }
-// Refuses the empty text.
+// Rejects the empty string.
 static bool send(const char *text, size_t length) {
   sets++;
   (void)text;
@@ -81,12 +81,12 @@ PORTAL_ENV(rules,
     NUMBER(.key = "kept", .at = &kept, .writable = true, .set = positive),        // written to its variable, after its `.set`
     NUMBER(.key = "asked", .writable = true, .get = get_level, .set = set_level), // it goes to its `.set`
     NUMBER(.key = "shown", .writable = true, .get = get_level),                   // nowhere for it to go
-    STRING(.key = "fixed", .value = "x", .writable = true),                       // a text with no `.set`
+    STRING(.key = "fixed", .value = "x", .writable = true),                       // a string with no `.set`
     STRING(.key = "sent", .value = "y", .writable = true, .set = send),           // it goes to its `.set`
     BOOLEAN(.key = "quiet", .set = hush),                                         // not writable
 );
 
-// ── what a function gives: each maker of a value, and the errors ────────────
+// ── what a function returns: each value macro, and the errors ───────────────
 
 static portal_env_value minus_seven(const portal_env_value *takes) {
   (void)takes;
@@ -104,8 +104,8 @@ static portal_env_value nothing(const portal_env_value *takes) {
   (void)takes;
   return portal_env_nothing;
 }
-// Fails as its number asks: with a reason, with a code and a reason, with the last code it may give, with nothing
-// said, and with PORTAL_OK and 6, codes it may not give.
+// Fails in the way its number selects: with a reason, with a code and a reason, with the last code it may return,
+// with no message, and with PORTAL_OK and 6, codes it may not return.
 static portal_env_value fail(const portal_env_value *takes) {
   if (takes->number == 0) return portal_env_error(.reason = "the motor is busy");
   if (takes->number == 1) return portal_env_error(.code = PORTAL_DENIED, .reason = "locked by the owner");
@@ -120,19 +120,20 @@ PORTAL_ENV(makers,
     FUNCTION(.key = "text", .call = done, .output = STRING()),
     FUNCTION(.key = "boolean", .call = yes, .output = BOOLEAN()),
     FUNCTION(.key = "nothing", .call = nothing),
-    FUNCTION(.key = "unread", .call = minus_seven), // with no `.output`, what it returns is not looked at
+    FUNCTION(.key = "unread", .call = minus_seven), // with no `.output`, its return value is ignored
     FUNCTION(.key = "fail", .call = fail, .input = NUMBER(), .output = NUMBER()),
 );
 
-// ── units: a number says what it is measured in, and a text what kind of text it holds ──
+// ── units: a number states its unit of measurement, and a string the kind of string it holds ──
 
 PORTAL_ENV(paint,
     NUMBER(.key = "width", .value = 3, .unit = "mm"),
     STRING(.key = "color", .value = "#ff8000", .unit = "color"),
 );
 
-// Rows that must not build. `make try` builds this file with -DREFUSE=1, 2 and 3, and the compiler has to stop at
-// the field each names: a function has no `.writable`, a number no `.call`, and a number's `.set` takes an int32_t.
+// Rows that must not compile. `make test` builds this file with -DREFUSE=1, 2 and 3, and the compiler must stop at
+// the field each one names: a function has no `.writable`, a number has no `.call`, and a number's `.set` takes an
+// int32_t.
 #if REFUSE == 1
 PORTAL_ENV(refused, FUNCTION(.key = "f", .call = nothing, .writable = true));
 #elif REFUSE == 2
@@ -141,16 +142,16 @@ PORTAL_ENV(refused, NUMBER(.key = "n", .call = nothing));
 PORTAL_ENV(refused, NUMBER(.key = "n", .writable = true, .set = set_led));
 #endif
 
-// ── the checks ───────────────────────────────────────────────────────────────
+// ── the test cases ───────────────────────────────────────────────────────────
 
 typedef struct {
   const char *action;       // "schema", "get", "set" or "call"
-  const char *path, *given; // in the short form: the path, and the value or the payload. NULL: none
-  portal_code code;         // what it should answer
-  const char *answer;       // what it should write, in the short form. NULL: nothing
+  const char *path, *given; // in the short notation: the path, and the value or the payload, or NULL for none
+  portal_code code;         // the code it should return
+  const char *answer;       // what it should write, in the short notation, or NULL for nothing
 } check;
 
-static const char misfit[] = "'the payload is not what it takes'"; // what the library says to a payload of another shape
+static const char misfit[] = "'the payload does not match the expected type'"; // the library's reply to a payload of another shape
 
 static const check checks[] = {
   { "schema", NULL, NULL, PORTAL_OK, schema },
@@ -163,10 +164,10 @@ static const check checks[] = {
   { "call", "['color', 'spin']", "90", PORTAL_OK, "290" },
   { "call", "['color', 'spin']", NULL, PORTAL_FAILED, misfit },
   { "call", "['color', 'spin']", "'90'", PORTAL_FAILED, misfit },
-  { "call", "['color', 'spin']", "-90", PORTAL_FAILED, "'it takes a whole number of degrees'" }, // the lamp's own refusal
+  { "call", "['color', 'spin']", "-90", PORTAL_FAILED, "'it takes a whole number of degrees'" }, // the lamp's own error
   // what is not there, or cannot be done there
   { "get", "['nothing']", NULL, PORTAL_UNKNOWN, NULL },
-  { "get", "['colo']", NULL, PORTAL_UNKNOWN, NULL }, // a name is compared whole
+  { "get", "['colo']", NULL, PORTAL_UNKNOWN, NULL }, // a name is compared in full
   { "get", "['model', 'size']", NULL, PORTAL_UNKNOWN, NULL },
   { "get", "['color', 'spin']", NULL, PORTAL_DENIED, NULL },
   { "set", "['nothing']", "1", PORTAL_UNKNOWN, NULL },
@@ -180,7 +181,7 @@ static const check checks[] = {
   { "call", "['nothing']", NULL, PORTAL_UNKNOWN, NULL },
   { "call", "['color', 'hue']", "1", PORTAL_DENIED, NULL },
   { "call", "[]", NULL, PORTAL_DENIED, NULL },
-  // a path that is not a list of texts and nothing after it
+  // a path that is not a list of strings with nothing after it
   { "get", NULL, NULL, PORTAL_UNKNOWN, NULL },
   { "get", "'model'", NULL, PORTAL_UNKNOWN, NULL },
   { "get", "['color', 5]", NULL, PORTAL_UNKNOWN, NULL },
@@ -192,7 +193,7 @@ static const check checks[] = {
 static const check freezing[] = {
   { "schema", NULL, NULL, PORTAL_OK, freezer_schema },
   { "get", "[]", NULL, PORTAL_OK, "{'celsius': -18, 'label': 'peas'}" },
-  // a number below 0, both ends of int32_t, and past them a number that is not taken
+  // a negative number, both ends of int32_t, and beyond them a number that is rejected
   { "set", "['celsius']", "-25", PORTAL_OK, NULL },
   { "get", "['celsius']", NULL, PORTAL_OK, "-25" },
   { "set", "['celsius']", "2147483647", PORTAL_OK, NULL },
@@ -202,10 +203,10 @@ static const check freezing[] = {
   { "set", "['celsius']", "2147483648", PORTAL_FAILED, NULL },
   { "set", "['celsius']", "-2147483649", PORTAL_FAILED, NULL },
   { "set", "['celsius']", "'cold'", PORTAL_FAILED, NULL },
-  // a text, set and read back
+  // a string, set and read back
   { "set", "['label']", "'ice'", PORTAL_OK, NULL },
   { "get", "['label']", NULL, PORTAL_OK, "'ice'" },
-  { "set", "['label']", "'too long'", PORTAL_FAILED, NULL }, // 8 bytes: its 8 chars do not hold them with the zero
+  { "set", "['label']", "'too long'", PORTAL_FAILED, NULL }, // 8 bytes do not fit in 8 chars with the terminating zero
   { "set", "['label']", "1", PORTAL_FAILED, NULL },
   // a function that takes an object: its two values arrive in the order of its rows
   { "call", "['stock']", "{'celsius': -20, 'label': 'fish'}", PORTAL_OK, "-20" },
@@ -213,7 +214,7 @@ static const check freezing[] = {
   { "call", "['stock']", "{'label': 'cod', 'celsius': -21}", PORTAL_OK, "-21" },
   { "get", "[]", NULL, PORTAL_OK, "{'celsius': -21, 'label': 'cod'}" },
   { "call", "['stock']", "{'celsius': 1, 'label': 'too long'}", PORTAL_FAILED, "'the label is too long'" },
-  // and payloads it does not take, with which it is not run: nothing changes
+  // and payloads it does not accept, for which it is not run: nothing changes
   { "call", "['stock']", "{'celsius': 1}", PORTAL_FAILED, misfit },                         // a name missing
   { "call", "['stock']", "{'celsius': 1, 'celsius': 2}", PORTAL_FAILED, misfit },           // a name twice
   { "call", "['stock']", "{'celsius': 1, 'label': 'x', 'more': 2}", PORTAL_FAILED, misfit }, // one name too many
@@ -250,7 +251,7 @@ static const check blinking[] = {
     "'ms', 'writable': true}}, {'key': 'uptime', 'type': 'number', 'meta': {'unit': 's'}}, {'key': 'limits', 'type': 'object', "
     "'children': [{'key': 'low', 'type': 'number'}, {'key': 'high', 'type': 'number'}]}]}" },
   { "get", "[]", NULL, PORTAL_OK, "{'firmware': '1.0.2', 'period': 500, 'uptime': 1, 'limits': {'low': 5, 'high': 28}}" },
-  { "get", "['uptime']", NULL, PORTAL_OK, "2" }, // asked again
+  { "get", "['uptime']", NULL, PORTAL_OK, "2" }, // read again
   { "set", "['period']", "250", PORTAL_OK, NULL },
   { "get", "['period']", NULL, PORTAL_OK, "250" },
   { "set", "['uptime']", "1", PORTAL_DENIED, NULL },
@@ -278,15 +279,15 @@ static const check ruling[] = {
 static const check setting[] = {
   { "set", "['kept']", "5", PORTAL_OK, NULL }, // written to its variable after its `.set`
   { "get", "['kept']", NULL, PORTAL_OK, "5" },
-  { "set", "['kept']", "0", PORTAL_FAILED, NULL }, // refused by its `.set`
-  { "get", "['kept']", NULL, PORTAL_OK, "5" },     // and the variable stays
+  { "set", "['kept']", "0", PORTAL_FAILED, NULL }, // rejected by its `.set`
+  { "get", "['kept']", NULL, PORTAL_OK, "5" },     // and the variable is unchanged
   { "set", "['asked']", "9", PORTAL_OK, NULL },    // to its `.set`
   { "get", "['shown']", NULL, PORTAL_OK, "9" },
   { "set", "['shown']", "1", PORTAL_DENIED, NULL },
   { "set", "['fixed']", "'z'", PORTAL_DENIED, NULL },
   { "set", "['sent']", "'z'", PORTAL_OK, NULL },     // to its `.set`
-  { "get", "['sent']", NULL, PORTAL_OK, "'y'" },     // and with no `.at` its `.value` stays
-  { "set", "['sent']", "''", PORTAL_FAILED, NULL },  // refused by its `.set`
+  { "get", "['sent']", NULL, PORTAL_OK, "'y'" },     // and with no `.at`, its `.value` is unchanged
+  { "set", "['sent']", "''", PORTAL_FAILED, NULL },  // rejected by its `.set`
   { "set", "['quiet']", "true", PORTAL_DENIED, NULL },
   { "set", "['count']", "1", PORTAL_DENIED, NULL },
 };
@@ -305,10 +306,10 @@ static const check making[] = {
   { "call", "['fail']", "5", PORTAL_FAILED, "'past the last code'" },
 };
 
-static int asked, wrong; // the checks that ran, and those answered otherwise
+static int asked, wrong; // the tests that ran, and those with a different result
 
-// Asks `env` what the check says, with a writer of `room` bytes, and prints one line. 0: room enough.
-// Any other room is fewer bytes than the answer, which should not fit it.
+// Runs the test case's request on `env`, with a writer of `room` bytes, and prints one line. A `room` of 0 means
+// enough space. Any other `room` is fewer bytes than the result, which should then not fit.
 static void run(const check *x, const portal_env *env, size_t room) {
   uint8_t forms[2][32], expected[512], bytes[room ? room : 512];
   portal_bytes path = made(x->path, PORTAL_WRITER(forms[0])), given = made(x->given, PORTAL_WRITER(forms[1]));
@@ -333,7 +334,7 @@ static void run(const check *x, const portal_env *env, size_t room) {
   printf("\n");
 }
 
-// A check of the program's own side, and its line.
+// Records a test of this program's own side, and prints its line.
 static void sure(bool fine, const char *what) {
   asked++;
   wrong += !fine;
@@ -342,13 +343,13 @@ static void sure(bool fine, const char *what) {
 
 int main(void) {
   // Not booleans, though each holds 21 or 20, the numbers of true and false: true in two bytes, which CBOR does not
-  // allow, and three floats. A boolean is the one byte f5 or f4.
+  // allow, and three floats. A boolean is the single byte f5 or f4.
   static const struct {
     size_t size;
     uint8_t bytes[5];
   } longer[] = { { 2, { 0xf8, 0x15 } }, { 3, { 0xf9, 0x00, 0x15 } }, { 5, { 0xfa, 0x00, 0x00, 0x00, 0x15 } }, { 3, { 0xf9, 0x00, 0x14 } } };
-  // Texts given back as they came, each in a room of its own size, so that a byte read past one's end is caught.
-  static uint8_t longest[3 + 300] = { 0x79, 0x01, 0x2c }; // the head of a text of 300 bytes, then its bytes
+  // Strings returned unchanged, each in a buffer of exactly its size, so that a byte read past its end is caught.
+  static uint8_t longest[3 + 300] = { 0x79, 0x01, 0x2c }; // the head of a 300-byte string, then its bytes
   static const uint8_t one[] = { 0x61, '!' }, no_text[] = { 0x60 };
   static const struct {
     const uint8_t *at;
@@ -371,12 +372,12 @@ int main(void) {
                       "{'type': 'object', 'children': [{'key': 'mix', 'type': 'function', 'meta': {'input': "
                       "{'type': 'object', 'children': [{'key': 'red', 'type': 'number', 'meta': {'unit': '%'}}]}}}]}" },
       &palette, 0);
-  // answers that do not fit their writer
+  // results that do not fit in their writer
   run(&(const check){ "schema", NULL, NULL, PORTAL_OK, schema }, &lamp, 64);
   run(&(const check){ "get", "[]", NULL, PORTAL_OK, "{'on': true, 'model': 'A19', 'color': {'hue': 290}}" }, &lamp, 8);
   for (size_t i = 0; i < sizeof freezing / sizeof *freezing; i++) run(&freezing[i], &freezer, 0);
 
-  // The light: the first value of the LED is not sent, and what the program writes to it does not pass `.set`.
+  // The light: the LED's initial value is not sent, and what the test writes to it does not go through `.set`.
   for (size_t i = 0; i < sizeof unlit / sizeof *unlit; i++) run(&unlit[i], &light, 0);
   sure(!sets && !pin, "the first value of led, false, is not sent: set_led has not run");
   for (size_t i = 0; i < sizeof lighting / sizeof *lighting; i++) run(&lighting[i], &light, 0);
@@ -397,7 +398,7 @@ int main(void) {
            fine ? "the same bytes" : "something else");
   }
 
-  // The blinker: the program changes a variable of its own before anything is asked of the env.
+  // The blinker: the test changes one of its own variables before the env receives any request.
   sure(period == 500, "period, the program's own variable: 500, as it started, before anything is asked");
   high = 28;
   for (size_t i = 0; i < sizeof blinking / sizeof *blinking; i++) run(&blinking[i], &blinker, 0);

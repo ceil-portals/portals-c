@@ -1,8 +1,9 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// A stand-in for the parts of Zephyr that zephyr/ether-ble-zephyr.c uses, for the tries on a desk computer: it
-// is not Zephyr. No thread runs here: a queue that is empty answers at once, and the clock counts its reads.
+// A stub for the parts of Zephyr that zephyr/ether-ble-zephyr.c uses, for the tests on a development machine: it
+// is not Zephyr. No thread runs here: an empty queue returns immediately, and the cycle count goes up by one on
+// each read.
 #include <errno.h>
 #include <stdbool.h>
 #include <string.h>
@@ -60,7 +61,7 @@ uint8_t bt_conn_index(const struct bt_conn *conn) {
   return conn->index;
 }
 
-// As Zephyr does it: each connection that is there, with a reference held while `func` runs.
+// As Zephyr does it: each existing connection, with a reference held while `func` runs.
 void bt_conn_foreach(enum bt_conn_type type, void (*func)(struct bt_conn *conn, void *data), void *data) {
   for (size_t i = 0; i < CONFIG_BT_MAX_CONN; i++) {
     if (!(type & BT_CONN_TYPE_LE) || !bt_conn_ref(&conns[i])) continue;

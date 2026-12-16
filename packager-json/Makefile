@@ -1,0 +1,46 @@
+# Portals in C, the JSON packager: its tests.
+#
+#   make test     runs the tests under the sanitizers: values and frames in both directions, the paradigm's test
+#                 cases as text, the rules through a core, the two size bounds, and a deterministic fuzz test; then
+#                 the convert tool on one frame
+#   make clean
+#
+#   V=1           shows every test
+#   BUILD=dir     where build output goes (default: build)
+#   PARADIGM=dir  the folder of the paradigm's examples.txt (default: ../../portals-paradigm)
+
+BUILD ?= build
+PARADIGM ?= ../../portals-paradigm
+C = ../core
+CHECKED = -std=c99 -Wall -Wextra -Wpedantic -Wconversion -Isrc -I$(C)/src -g -O1 -fsanitize=address,undefined \
+  -fno-sanitize-recover=all
+
+test: $(BUILD)/json $(BUILD)/convert
+	@if [ -n "$(V)" ]; then $(BUILD)/json $(abspath $(PARADIGM))/examples.txt; \
+	elif $(BUILD)/json $(abspath $(PARADIGM))/examples.txt > $(BUILD)/json.log 2>&1; then \
+	  echo "c, frames as JSON text: $$(tail -1 $(BUILD)/json.log)"; \
+	else cat $(BUILD)/json.log; exit 1; fi
+	@text='$(FRAME_TEXT)'; \
+	if [ "$$(echo "$$text" | $(BUILD)/convert to-frame)" = $(FRAME_HEX) ] && \
+	   [ "$$(echo $(FRAME_HEX) | $(BUILD)/convert to-json)" = "$$text" ]; then echo "c, the convert tool: PASS"; \
+	else echo "c, the convert tool: FAIL on the paradigm's 46-byte frame"; exit 1; fi
+
+# The frame from the paradigm's README, as text and as bytes, for the convert tool.
+FRAME_TEXT = {"from":"sensor","to":"3a1aa6e23fe54021","sync":3,"queue":[{"index":40963,"reply":3,"payload":{"celsius":21}}]}
+FRAME_HEX = 85006673656e736f7270336131616136653233666535343032310381518419a00303004aa16763656c7369757315
+
+# The tests, with a core at its default limits.
+$(BUILD)/json: src/portals_json.c src/portals_json.h tests/json.c $(C)/src/portals.c $(C)/src/cbor.c $(C)/src/portals.h
+	@mkdir -p $(BUILD)
+	@$(CC) $(CHECKED) $(C)/src/portals.c $(C)/src/cbor.c src/portals_json.c tests/json.c -o $@
+
+# A command-line tool for testing the JSON packager from other programs: `convert to-frame`, `to-json`, `value-to-bytes`
+# or `value-to-json` converts each line of its standard input. tests/convert.c describes it.
+$(BUILD)/convert: src/portals_json.c src/portals_json.h tests/convert.c $(C)/src/cbor.c $(C)/src/portals.h
+	@mkdir -p $(BUILD)
+	@$(CC) $(CHECKED) $(C)/src/cbor.c src/portals_json.c tests/convert.c -o $@
+
+clean:
+	rm -rf $(BUILD)/json $(BUILD)/json.dSYM $(BUILD)/json.log $(BUILD)/convert $(BUILD)/convert.dSYM
+
+.PHONY: test clean

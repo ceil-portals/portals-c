@@ -1,10 +1,10 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the env through the portals core: the lamp and the freezer of try.h, each exposed with
-// portal_env_actions, both on one core, and a visitor with a core of its own, joined in memory in this program.
-// Each exchange is one line: what the visitor asked, what came back, and whether that is what the type says. It
-// ends with 1 when one is not.
+// Tests the env through the portals core: the lamp and the freezer of try.h, each exposed with
+// portal_env_actions, both on one core, and a visitor with its own core, connected in memory in this program.
+// Each exchange prints one line: the visitor's request, the result, and whether that is what the type specifies.
+// It exits with 1 if any result is not.
 #include "try.h"
 
 // ── the medium: in memory ────────────────────────────────────────────────────
@@ -29,7 +29,7 @@ static void visitor_send(uint32_t link, const uint8_t *frame, size_t length, por
   (void)link, (void)core;
   post(&to_lamp, frame, length);
 }
-static uint32_t random32(void) { // enough for a try, not for a device
+static uint32_t random32(void) { // good enough for a test, not for a device
   static uint32_t seed = 2463534242u;
   seed ^= seed << 13;
   seed ^= seed >> 17;
@@ -43,13 +43,13 @@ static const portal_api visitor_api = { .etherSend = visitor_send, .etherListen 
                                         .allow = portal_anyone, .random = random32, PORTAL_CBOR, PORTAL_OPERATIONS };
 static portals_core host = { .api = &lamp_api }, visitor = { .api = &visitor_api };
 
-// The host's handler. The core answers the lamp and the freezer itself: a call comes here only into a name exposed
-// with no actions, and it is unknown.
+// The host's handler. The core serves the lamp and the freezer itself: a call only comes here for a name exposed
+// with no actions, and this handler ends it with unknown.
 static void serve(const portal_event *event) {
   if (event->type == PORTAL_CALL) portal_fail(&host, &event->ref, PORTAL_UNKNOWN, NULL);
 }
 
-// The visitor's: the reply to the call it waits for, kept.
+// The visitor's handler: it keeps the reply to the call it is waiting for.
 static uint32_t visit, waiting;
 static bool replied;
 static portal_code code;
@@ -72,7 +72,7 @@ static void deliver(mailbox *box, portals_core *to, void (*handle)(const portal_
   box->count = 0;
 }
 
-// Carries frames both ways until neither side has anything to say.
+// Carries frames both ways until neither side has anything to send.
 static void settle(void) {
   for (int round = 0; round < 20; round++) {
     portal_flush(&host);
@@ -86,13 +86,13 @@ static void settle(void) {
 // ── the exchanges ────────────────────────────────────────────────────────────
 
 typedef struct {
-  const char *action, *payload; // the payload in the short form. NULL: none
-  portal_code code;             // how the reply should end
-  const char *answer;           // what it should bring: a payload in the short form, or with an error the message. NULL: nothing
+  const char *action, *payload; // the payload in the short notation, or NULL for none
+  portal_code code;             // the code the reply should have
+  const char *answer;           // the expected payload in the short notation, or for an error the message, or NULL for none
 } exchange;
 
 static const char about[] = "{'id': 'lamp', 'description': 'a lamp', 'type': 'env', 'actions': {}}";
-static const char misfit[] = "the payload is not what it takes"; // what the library says to a payload of another shape
+static const char misfit[] = "the payload does not match the expected type"; // the library's reply to a payload of another shape
 
 static const exchange exchanges[] = {
   { "@describe", NULL, PORTAL_OK, about },
@@ -107,10 +107,10 @@ static const exchange exchanges[] = {
   { "get", "[]", PORTAL_OK, "{'on': false, 'model': 'A19', 'color': {'hue': 200}}" },
   { "call", "[['color', 'spin'], 90]", PORTAL_OK, "290" },
   { "call", "[['color', 'spin']]", PORTAL_FAILED, misfit },
-  { "call", "[['color', 'spin'], -90]", PORTAL_FAILED, "it takes a whole number of degrees" }, // the lamp's own refusal
+  { "call", "[['color', 'spin'], -90]", PORTAL_FAILED, "it takes a whole number of degrees" }, // the lamp's own error
   // what is not there, or cannot be done there
   { "get", "['nothing']", PORTAL_UNKNOWN, NULL },
-  { "get", "['colo']", PORTAL_UNKNOWN, NULL }, // a name is compared whole
+  { "get", "['colo']", PORTAL_UNKNOWN, NULL }, // a name is compared in full
   { "get", "['model', 'size']", PORTAL_UNKNOWN, NULL },
   { "get", "['color', 'spin']", PORTAL_DENIED, NULL },
   { "set", "[['nothing'], 1]", PORTAL_UNKNOWN, NULL },
@@ -138,7 +138,7 @@ static const exchange exchanges[] = {
   { "nothing", NULL, PORTAL_UNKNOWN, NULL },     // not an action of the lamp
 };
 
-// What the core describes the freezer with, as the map a hand would pack.
+// The core's description of the freezer, as a map written out by hand.
 static const char freezer_about[] = "{'id': 'freezer', 'description': 'a freezer', 'type': 'env', 'actions': {}}";
 
 static const exchange freezing[] = {
@@ -155,8 +155,8 @@ static const exchange freezing[] = {
   { "blink", NULL, PORTAL_UNKNOWN, NULL }, // not an action of the freezer
 };
 
-// Envs that are not exposed: a row with no key, a function with no `.call` below an object, a row that says
-// `.writable` with nowhere for the value to go, and a text with `.at` and no `.size`.
+// Envs that are not exposed: a row with no key, a function with no `.call` below an object, a row with
+// `.writable` and nowhere for the value to go, and a string with `.at` and no `.size`.
 PORTAL_ENV(keyless, NUMBER(.value = 30), BOOLEAN(.key = "on"));
 PORTAL_ENV(uncalled, OBJECT(.key = "lights", ROWS(FUNCTION(.key = "blink"))));
 PORTAL_ENV(nowhere, NUMBER(.key = "count", .writable = true));
@@ -170,9 +170,9 @@ static const struct {
                 { &nowhere, "nowhere", "a row that says .writable, with nowhere for the value to go" },
                 { &unsized, "unsized", "a text with .at and no .size" } };
 
-static int asked, wrong; // the lines that ran, and those that are not as the type says
+static int asked, wrong; // the lines that ran, and those that do not match the type
 
-// Makes the call the exchange says on `connection`, and prints one line.
+// Makes the exchange's call on `connection`, and prints one line.
 static void call_on(uint32_t connection, const exchange *x) {
   uint8_t sent[64], expected[512];
   portal_bytes payload = made(x->payload, PORTAL_WRITER(sent));
@@ -198,7 +198,7 @@ static void call_on(uint32_t connection, const exchange *x) {
 
 int main(void) {
   if (!portal_complete(&lamp_api) || !portal_complete(&visitor_api)) return 3;
-  // While every place in the core is free, the envs that cannot be answered are not exposed.
+  // While every slot in the core is free, the envs that cannot be served are not exposed.
   for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
     bool exposed = portal_expose(&host, refused[i].id, "refused", portal_env_actions, refused[i].env);
     asked++;
@@ -211,7 +211,7 @@ int main(void) {
   uint32_t lamp_visit = portal_enter(&visitor, "lamp", 1), freezer_visit = portal_enter(&visitor, "freezer", 1);
   for (size_t i = 0; i < sizeof exchanges / sizeof *exchanges; i++) call_on(lamp_visit, &exchanges[i]);
   for (size_t i = 0; i < sizeof freezing / sizeof *freezing; i++) call_on(freezer_visit, &freezing[i]);
-  // A name exposed with no actions, in the place of the freezer once it is taken back, is not answered as the freezer.
+  // A name exposed with no actions, in the freezer's slot once the freezer is unexposed, is not served as the freezer.
   portal_unexpose(&host, "freezer");
   portal_expose(&host, "plain", "a plain one", PORTAL_NO_ACTIONS, NULL);
   printf("  the freezer taken back, and \"plain\" exposed in its place:\n");

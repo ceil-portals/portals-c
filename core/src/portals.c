@@ -1,56 +1,57 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Portals in C: the portals core. portals.h says what it is and how it is driven.
+// Portals in C: the portals core. portals.h describes what it is and how it is driven.
 //
 // THE SCOPE, MEMBER BY MEMBER
 //
-// Every member but `random` takes its arguments and then the core, and calls the others through
-// the core's table: core->api->push(..., core). The library's own are portal_op_<name> here, and the
-// binary packager's are in cbor.c.
+// Every member except `random` takes its arguments followed by the core, and calls the others through
+// the core's table: core->api->push(..., core). The library's own members are portal_op_<name> here, and
+// the binary packager's are in cbor.c.
 //
-// Given by the program
-//   etherSend        hands a frame to the medium: sends it, or copies it, before it returns, as the
-//                    core builds its next frame in the same buffer
-//   etherListen      frames to this id are for this core from now on: a name I expose, or a visit of mine
-//   etherUnlisten    and no longer
-//   allow            may this caller use this action. Without it, nobody gets in
-//   random           32 bits nobody can guess: my ids, and the index a host counts from
+// Provided by the application
+//   etherSend        passes a frame to the medium: it sends the frame, or copies it, before it returns, because
+//                    the core builds its next frame in the same buffer
+//   etherListen      frames to this id are for this core from now on: a name it exposes, or one of its visits
+//   etherUnlisten    frames to this id are no longer for this core
+//   allow            returns whether this caller may use this action. Without it, nobody is accepted
+//   random           returns 32 unpredictable random bits, for this side's ids and the index a host counts from
 //
 // The packager
-//   unpack           the next piece of a frame that arrived: its head, then one entry at a time
-//   pack             adds one piece to a frame that leaves, or only counts it
+//   unpack           reads the next piece of an arrived frame: its head, then one entry at a time
+//   pack             adds one piece to an outgoing frame, or only counts its size
 //
-// Asked from outside
+// Called from outside
 //   expose           exposes actions under a name, and listens for the name
-//   unexpose         takes it back: its visitors get the ended frame
-//   receive          takes one piece: at most one event, and whether the next piece of the frame is wanted
-//   enter            makes my id, begins a connection, queues `@enter` and listens for the id
+//   unexpose         stops exposing a name; its visitors get the ended frame
+//   receive          processes one piece: produces at most one event, and returns whether the next piece of the frame is wanted
+//   enter            makes this side's id, begins a connection, queues `@enter` and listens for the id
 //   call             queues a call
-//   reply            queues what a call of theirs came to, or failed when that can never fit
+//   reply            queues the result of a call from the other side, or failed if the result can never fit
 //   leave            ends a connection with gone
-//   flush            sends one frame for each connection that has something to say
-//   repeat           marks what is not confirmed, to be said again, and counts since each visitor was heard
+//   flush            sends one frame for each connection that has something to send
+//   repeat           marks unacknowledged entries to be resent, and counts the ticks since each visitor was last heard from
 //
-// Inner steps
-//   begin            a place for a new connection, and the index it counts from
-//   end              forgets a connection, sends the ended frame, tells the program, stops listening for my id
-//   push             queues an entry of mine, or ends the connection when no number is left
-//   decide           what a call of theirs comes to: the core's own answer, or an action's or the program's to run
-//   start            takes the head of a connection frame: whose it is, what they confirmed, whether its sync is from another connection
-//   take             takes an entry when it comes next, or begins a connection with it. A call for an action runs it
-//   confirm          drops the entries of mine they have taken
-//   say              sends where I stand, with as many of my entries as fit
+// Internal steps
+//   begin            finds a slot for a new connection, and the index it counts from
+//   end              forgets a connection, sends the ended frame, notifies the application, stops listening for this side's id
+//   push             queues an entry of this side, or ends the connection when no index is left
+//   decide           decides who replies to a call from the other side: the core itself, or an action or the application
+//   start            processes a connection frame's head: whose it is, what it acknowledges, whether its sync is from another connection
+//   take             accepts an entry if it is the next one, or begins a connection with it. A call for an action runs the action
+//   confirm          drops the entries of this side that the other side has accepted
+//   say              sends this side's sync, with as many of its entries as fit
 //   over             sends the ended frame
 //
-// Plain helpers only work out, look up or write an answer: find, held, quiet, named, mine, theirs, id_of,
-// ref_of, same, queued, around, carried, answer_in, describe. The program's side also has two of the program's members
-// ready: portal_anyone and portal_unshared. The ether's side, at the bottom, turns a frame into pieces,
-// portal_arrive and portal_next, and ends what a link that is over held: portal_link_ended.
+// Plain helpers only compute, look up or write an answer: find, held, quiet, named, mine, theirs, id_of,
+// ref_of, same, queued, around, carried, answer_in, describe. The application's side also has two ready-made
+// application members: portal_anyone and portal_unshared. The ether's side, at the bottom, turns a frame into
+// pieces (portal_arrive and portal_next), and ends the connections held on a link that has ended
+// (portal_link_ended).
 
 #include "portals.h"
 
-// The limits the code relies on: this line does not compile when one of them is broken.
+// The limits the code relies on: this line fails to compile if any of them is violated.
 typedef char portal_limits[PORTAL_ID_SIZE >= 16 && PORTAL_ID_SIZE < 256 && PORTAL_MAX_CONNECTIONS < 256 && PORTAL_QUEUE_SIZE < 65536 && PORTAL_QUIET_TICKS < 65536 ? 1 : -1];
 
 // ───────────────────────────────── helpers ───────────────────────────────────
@@ -71,16 +72,16 @@ static bool same(portal_bytes one, portal_bytes other) {
   return one.length == other.length && (!one.length || memcmp(one.at, other.at, one.length) == 0);
 }
 
-// The connection a handle stands for, while it lasts. A handle is a serial number over the place
-// plus one, so it is never 0 and a place that is used again gets a new one.
+// Returns the connection a handle refers to, while it lasts. A handle is a serial number in the upper bits
+// and the slot's index plus one in the low byte, so it is never 0, and a slot that is reused gets a new one.
 static portal_connection *held(portals_core *core, uint32_t handle) {
-  size_t place = (handle & 255) - 1; // wraps for 0, and then it is no place
+  size_t place = (handle & 255) - 1; // wraps around for 0, and then it is no slot
   return place < PORTAL_MAX_CONNECTIONS && getFromState(&getFromState(core, connections)[place], handle) == handle
            ? &getFromState(core, connections)[place]
            : NULL;
 }
 
-// The connection a frame names: `to` is my id in it, `from` is theirs.
+// Returns the connection a frame refers to: `to` is this side's id in it, and `from` is the other side's.
 static portal_connection *find(portals_core *core, portal_bytes to, portal_bytes from) {
   for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
     portal_connection *c = &getFromState(core, connections)[i];
@@ -89,7 +90,7 @@ static portal_connection *find(portals_core *core, portal_bytes to, portal_bytes
   return NULL;
 }
 
-// A hosted connection whose visitor has not been heard for PORTAL_QUIET_TICKS calls of portal_tick.
+// Returns a hosted connection whose visitor has not been heard from for PORTAL_QUIET_TICKS calls of portal_tick.
 static portal_connection *quiet(portals_core *core) {
   for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
     portal_connection *c = &getFromState(core, connections)[i];
@@ -98,7 +99,7 @@ static portal_connection *quiet(portals_core *core) {
   return NULL;
 }
 
-// What is exposed under a name, or NULL.
+// Returns what is exposed under a name, or NULL.
 static portal_exposed *named(portals_core *core, portal_bytes name) {
   for (size_t i = 0; i < PORTAL_MAX_EXPOSED; i++) {
     portal_exposed *exposed = &getFromState(core, exposed)[i];
@@ -107,15 +108,15 @@ static portal_exposed *named(portals_core *core, portal_bytes name) {
   return NULL;
 }
 
-// An entry of mine in the queue, as it was packed. The core keeps its length in front of it.
+// Returns an entry of this side from the queue, as it was packed. The core stores its length in front of it.
 static portal_bytes queued(const uint8_t *at) {
   uint16_t length;
   memcpy(&length, at, sizeof length);
   return (portal_bytes){ at + sizeof length, length };
 }
 
-// What a frame of this connection spends besides its entries, when it carries `count` of them
-// with this `sync`. `pack` counts it, with a writer that has no room.
+// Returns the number of bytes a frame of this connection needs in addition to its entries, when it carries
+// `count` of them with this `sync`. `pack` counts them, with a writer that has a capacity of 0.
 static size_t around(portals_core *core, const portal_connection *c, uint32_t sync, uint32_t count) {
   portal_writer w = { NULL, 0, 0 };
   portal_piece piece = { .kind = PORTAL_PIECE_HEAD, .from = mine(c), .to = theirs(c), .sync = sync, .count = count };
@@ -125,7 +126,7 @@ static size_t around(portals_core *core, const portal_connection *c, uint32_t sy
   return w.length;
 }
 
-// What an entry of mine takes in a frame, after `before` others.
+// Returns the number of bytes an entry of this side takes in a frame, after `before` others.
 static size_t carried(portals_core *core, portal_bytes entry, uint32_t before) {
   portal_writer w = { NULL, 0, 0 };
   portal_piece piece = { .kind = PORTAL_PIECE_PACKED, .count = before, .body = entry };
@@ -133,8 +134,9 @@ static size_t carried(portals_core *core, portal_bytes entry, uint32_t before) {
   return w.length;
 }
 
-// An answer written into the core's buffer, as the body of its reply: with code 0 the value, with another code
-// the text in it, which is the message. An answer that does not fit the buffer is failed, and says nothing.
+// Returns an answer written into the core's buffer, as the body of its reply: the value for code 0, and for any
+// other code the text string in it, which is the message. An answer that does not fit in the buffer becomes
+// failed, with no message.
 static portal_bytes answer_in(const portal_writer *w, portal_code *code) {
   bool fits = w->length <= w->capacity;
   portal_reader message = portal_reader_of((portal_bytes){ w->bytes, fits ? w->length : 0 });
@@ -143,12 +145,12 @@ static portal_bytes answer_in(const portal_writer *w, portal_code *code) {
   return body.length ? body : PORTAL_NONE;
 }
 
-// What `@describe` answers for a name I expose: { "id": name, "description": description, "actions": { action: {}, ... } },
-// the actions in the order of their list. Actions that make up a type say it, and list none:
+// Writes the reply to `@describe` for a name this side exposes: { "id": name, "description": description, "actions": { action: {}, ... } },
+// with the actions in the order of their list. Actions that implement a type include it, and list no actions:
 // { "id": name, "description": description, "type": type, "actions": {} }.
 static void describe(const portal_exposed *exposed, portal_writer *w) {
   const portal_actions *actions = &getFromState(exposed, actions);
-  const char *description = getFromState(exposed, description); // NULL: it has none, and says an empty text
+  const char *description = getFromState(exposed, description); // NULL if there is none, and then an empty string is written
   const char *const said[] = { "id", getFromState(exposed, name), "description", description ? description : "", "type", actions->type };
   uint32_t pairs = actions->type ? 3 : 2; // before "actions"
   portal_write(w, PORTAL_MAP, pairs + 1);
@@ -163,7 +165,7 @@ static void describe(const portal_exposed *exposed, portal_writer *w) {
 
 // ───────────────────────────────── connections ───────────────────────────────
 
-// A place for a new connection: a free one, or failing that a hosted one that has not opened,
+// Returns a slot for a new connection: a free one, or failing that a hosted one that has not opened,
 // which a host may forget at any time.
 portal_connection *portal_op_begin(portal_bytes name, bool hosted, uint32_t link, uint32_t who, portals_core *core) {
   portal_connection *c = NULL;
@@ -190,9 +192,9 @@ portal_connection *portal_op_begin(portal_bytes name, bool hosted, uint32_t link
   return c;
 }
 
-// Forgets a connection. `answer`: the other side gets the ended frame with `code`. The program gets
-// PORTAL_CLOSE in `event` when the connection had opened or is my own visit. Without an `event` the
-// program ended it itself, and is not told.
+// Forgets a connection. If `answer` is true, the other side gets the ended frame with `code`. The application
+// gets PORTAL_CLOSE in `event` if the connection had opened or is this side's own visit. Without an `event`, the
+// application ended the connection itself, and is not notified.
 void portal_op_end(portal_connection *c, portal_event *event, portal_code code, portal_bytes message, bool answer,
                    portals_core *core) {
   if (answer) core->api->over(getFromState(c, link), mine(c), theirs(c), code, message, core);
@@ -202,20 +204,20 @@ void portal_op_end(portal_connection *c, portal_event *event, portal_code code, 
   setInState(c, handle, 0);
 }
 
-// Queues an entry of mine. False: it has no room now, it can never fit a frame, or no number is left
-// and the connection has ended with gone. A host may meet that at a reply, after the
-// action has run.
+// Queues an entry of this side. Returns false if there is no space for it now, if it can never fit in a frame,
+// or if no index is left and the connection has ended with gone. A host may run into that last case with a
+// reply, after the action has run.
 bool portal_op_push(portal_connection *c, portal_event *event, portal_bytes method, uint32_t reply, portal_code code,
                     portal_bytes body, portals_core *core) {
   uint32_t index = getFromState(c, next);
   if (index - 1u >= PORTAL_MAX_INDEX) {
-    core->api->end(c, event, PORTAL_GONE, portal_bytes_of("out of numbers"), true, core);
+    core->api->end(c, event, PORTAL_GONE, portal_bytes_of("index limit reached"), true, core);
     return false;
   }
   portal_piece entry = { .kind = method.at ? PORTAL_PIECE_CALL : PORTAL_PIECE_REPLY, .index = index, .name = method, .reply = reply,
                          .code = code, .body = body };
   portal_writer w = { NULL, 0, 0 };
-  core->api->pack(&w, &entry, core); // counted only
+  core->api->pack(&w, &entry, core); // only counts the size
   size_t at = getFromState(c, length);
   uint16_t size = (uint16_t)w.length;
   if (sizeof size + w.length > sizeof getFromState(c, queue) - at) return false;
@@ -230,7 +232,7 @@ bool portal_op_push(portal_connection *c, portal_event *event, portal_bytes meth
   return true;
 }
 
-// Drops the entries of mine they have taken. True if any went.
+// Drops the entries of this side that the other side has accepted. Returns true if any were dropped.
 bool portal_op_confirm(portal_connection *c, uint32_t sync, portals_core *core) {
   (void)core;
   uint32_t oldest = getFromState(c, next) - getFromState(c, count), taken = sync < oldest ? 0 : sync - oldest + 1;
@@ -246,8 +248,8 @@ bool portal_op_confirm(portal_connection *c, uint32_t sync, portals_core *core) 
   return taken > 0;
 }
 
-// Sends where I stand: how far I have taken theirs, and as many of mine as fit, oldest first.
-// Until `@enter` is replied to, a visitor's frame carries it alone.
+// Sends this side's sync, which is how far it has accepted the other side's entries, and as many of its
+// own entries as fit, oldest first. Until `@enter` gets its reply, a visitor's frame carries only `@enter`.
 void portal_op_say(portal_connection *c, portals_core *core) {
   uint32_t sync = getFromState(c, sync), fit = 0;
   uint32_t most = getFromState(c, hosted) || getFromState(c, opened) ? getFromState(c, count) : 1;
@@ -273,7 +275,7 @@ void portal_op_say(portal_connection *c, portals_core *core) {
   setInState(c, dirty, false);
 }
 
-// The ended frame. A message that does not fit is left out.
+// Sends the ended frame. A message that does not fit is dropped.
 void portal_op_over(uint32_t link, portal_bytes from, portal_bytes to, portal_code code, portal_bytes message, portals_core *core) {
   portal_writer w = { getFromState(core, out), sizeof getFromState(core, out), 0 };
   portal_piece ended = { .kind = PORTAL_PIECE_ENDED, .from = from, .to = to, .code = code, .body = message };
@@ -283,10 +285,10 @@ void portal_op_over(uint32_t link, portal_bytes from, portal_bytes to, portal_co
 
 // ───────────────────────────────── frames in ─────────────────────────────────
 
-// What a call of theirs comes to. True: the core answers it itself, and the event holds the answer
-// in `code` and `body`. False: it is an action's or the program's to run. Whether a call into what I expose
-// is allowed is asked first, and with no `allow` it is denied. A visitor answers `@describe` with unknown, like
-// every reserved name it does not know.
+// Decides who replies to a call from the other side. Returns true if the core replies to it itself, with the
+// reply in the event's `code` and `body`. Returns false if an action or the application must run it. For a call
+// into what this side exposes, `allow` is asked first, and with no `allow` the call is denied. A visitor replies
+// to `@describe` with unknown, like every reserved name it does not know.
 bool portal_op_decide(const portal_connection *c, portal_event *call, portals_core *core) {
   portal_exposed *exposed = getFromState(c, hosted) ? named(core, getFromState(c, name)) : NULL;
   portal_writer w = { getFromState(core, out), sizeof getFromState(core, out), 0 };
@@ -299,46 +301,47 @@ bool portal_op_decide(const portal_connection *c, portal_event *call, portals_co
   return true;
 }
 
-// The head of a connection frame. One that can be read, with a sync that is not from another connection, is heard: its connection is not quiet.
-// True: its entries are wanted.
+// Processes the head of a connection frame. A readable head whose sync is not from another connection means
+// that the other side was heard from: its connection is no longer quiet. Returns true if the frame's entries are wanted.
 bool portal_op_start(portal_connection *c, const portal_piece *head, portal_event *event, portals_core *core) {
   uint32_t sync = head->sync;
-  if (!c) { // a connection I do not know: only a frame that can be a beginning goes on, to its first entry
+  if (!c) { // a connection this side does not know: only a frame that may begin a connection goes on, to its first entry
     if (named(core, head->to) && head->whole && !sync && head->count) return true;
     core->api->over(head->link, head->to, head->from, PORTAL_GONE, PORTAL_NONE, core);
     return false;
   }
   bool hosted = getFromState(c, hosted);
-  if (hosted) setInState(c, link, head->link); // answer where their latest frame came from
+  if (hosted) setInState(c, link, head->link); // reply on the link the other side's latest frame came from
   if (!head->whole || sync > PORTAL_MAX_INDEX) { // a head that cannot be read
     core->api->end(c, event, PORTAL_FAILED, PORTAL_NONE, true, core);
     return false;
   }
-  // A `sync` that names no entry I sent in this connection is from another one.
+  // A `sync` that refers to no entry this side sent in this connection comes from another connection.
   if (hosted && sync && sync - getFromState(c, first) >= getFromState(c, next) - getFromState(c, first)) {
     core->api->end(c, event, PORTAL_GONE, PORTAL_NONE, true, core);
     return false;
   }
-  setInState(c, quiet, 0); // they were heard
-  // They have these: stop sending them. A visitor keeps `@enter` until it is replied to.
+  setInState(c, quiet, 0); // the other side was heard from
+  // The other side has these entries, so stop sending them. A visitor keeps `@enter` until it gets its reply.
   bool confirmed = (hosted || getFromState(c, opened)) && core->api->confirm(c, sync, core);
-  // Say where I stand when they confirmed something, when their frame carries entries (they have not
-  // seen my sync), when they have not confirmed all of mine, or when they have taken none of mine.
+  // Send this side's sync if the other side acknowledged something, if its frame carries entries (it has not
+  // seen this side's sync), if it has not acknowledged all of this side's entries, or if it has accepted none of them.
   if (confirmed || head->count || getFromState(c, count) || !sync) setInState(c, dirty, true);
   if (!hosted) return true;
-  if (!sync) return false; // from sync 0 a host takes nothing
+  if (!sync) return false; // a host accepts nothing from sync 0
   if (getFromState(c, opened)) return true;
-  setInState(c, opened, true); // the first frame that confirms one of mine
+  setInState(c, opened, true); // the first frame that acknowledges an entry of this side
   *event = (portal_event){ PORTAL_OPEN, ref_of(c, 0), head->who, PORTAL_NONE, PORTAL_OK, PORTAL_NONE };
   return true;
 }
 
-// An entry, taken when it comes next. True: the next entry of the frame is wanted. A host takes a call
-// for the program only while none of its own entries waits to be confirmed. A beginning that finds every
-// place taken gets the place of a quiet connection, which ends with gone.
+// Processes an entry, which is accepted if it is the next one. Returns true if the next entry of the frame is
+// wanted. A host accepts a call for the application only while none of its own entries is waiting to be
+// acknowledged. A frame that begins a connection and finds no free slot gets the slot of a quiet connection,
+// which ends with gone.
 bool portal_op_take(portal_connection *c, const portal_piece *entry, portal_event *event, portals_core *core) {
   if (!c) {
-    // The first entry of a frame that can be a beginning. An entry of a connection that ended
+    // The first entry of a frame that may begin a connection. An entry of a connection that ended
     // earlier in this frame is not read.
     portal_exposed *exposed = named(core, entry->to);
     if (!exposed || entry->sync) return false;
@@ -346,16 +349,17 @@ bool portal_op_take(portal_connection *c, const portal_piece *entry, portal_even
       core->api->over(entry->link, entry->to, entry->from, PORTAL_GONE, PORTAL_NONE, core);
       return false;
     }
-    // A beginning. A visitor that is not let in, as none is with no `allow`, is answered, and nothing is kept.
+    // A frame that begins a connection. A rejected visitor (with no `allow`, every visitor is rejected) gets
+    // the ended frame, and nothing is kept.
     portal_event asked = { PORTAL_CALL, { 0, 1, portal_bytes_of(getFromState(exposed, name)) }, entry->who, entry->name, PORTAL_OK, PORTAL_NONE };
     bool allowed = core->api->allow && core->api->allow(&asked, core), fits = entry->from.length <= PORTAL_ID_SIZE;
     c = allowed && fits ? core->api->begin(asked.ref.name, true, entry->link, entry->who, core) : NULL;
     portal_connection *old = allowed && fits && !c ? quiet(core) : NULL;
-    if (old) { // every place is taken: a quiet connection gives its place
+    if (old) { // no slot is free: a quiet connection gives up its slot
       core->api->end(old, event, PORTAL_GONE, PORTAL_NONE, true, core);
       c = core->api->begin(asked.ref.name, true, entry->link, entry->who, core);
     }
-    if (!c) { // not let in, no room, or an id too long to hold
+    if (!c) { // rejected, no free slot, or an id too long to store
       core->api->over(entry->link, entry->to, entry->from, allowed ? PORTAL_FAILED : PORTAL_DENIED, PORTAL_NONE, core);
       return false;
     }
@@ -369,11 +373,11 @@ bool portal_op_take(portal_connection *c, const portal_piece *entry, portal_even
     core->api->end(c, event, PORTAL_FAILED, PORTAL_NONE, true, core);
     return false;
   }
-  // A repeat, or one that is early, is skipped by its index alone. A visitor that is
-  // entering takes the reply to `@enter` whatever its index, and nothing else.
+  // A duplicate, or an entry that arrives early, is skipped by its index alone. A visitor that is
+  // entering accepts the reply to `@enter` whatever its index, and nothing else.
   bool call = entry->kind == PORTAL_PIECE_CALL, entering = !getFromState(c, hosted) && !getFromState(c, opened);
   if (entering ? entry->reply != 1 : entry->index != getFromState(c, sync) + 1) return true;
-  // An entry that cannot be read ends the connection: the entries before it stay taken, and nothing after it is read.
+  // An entry that cannot be read ends the connection: the entries before it stay accepted, and nothing after it is read.
   if (!entry->whole || (call ? !entry->name.length : entry->reply - 1u >= PORTAL_MAX_INDEX)) {
     core->api->end(c, event, PORTAL_FAILED, PORTAL_NONE, true, core);
     return false;
@@ -381,19 +385,19 @@ bool portal_op_take(portal_connection *c, const portal_piece *entry, portal_even
   *event = (portal_event){ call ? PORTAL_CALL : PORTAL_REPLY, ref_of(c, call ? entry->index : entry->reply), getFromState(c, who),
                            entry->name, entry->code > PORTAL_TIMEOUT ? PORTAL_FAILED : (portal_code)entry->code, entry->body }; // a code above 5 is read as failed
   if (call && core->api->decide(c, event, core)) {
-    // The core's own answer. While its queue has no room for it, the call is not taken: it comes
-    // again, and so does the rest of the frame. An answer that can never fit is failed.
+    // The core's own answer. While its queue has no space for it, the call is not accepted: it is
+    // resent, and so is the rest of the frame. An answer that can never fit becomes failed.
     bool answered = core->api->push(c, event, PORTAL_NONE, entry->index, event->code, event->body, core);
     if (!answered && getFromState(c, handle) && !getFromState(c, count))
       answered = core->api->push(c, event, PORTAL_NONE, entry->index, PORTAL_FAILED, PORTAL_NONE, core);
-    if (!getFromState(c, handle)) return false; // no number was left: the event holds PORTAL_CLOSE
+    if (!getFromState(c, handle)) return false; // no index was left: the event holds PORTAL_CLOSE
     if (answered) setInState(c, sync, entry->index);
     *event = (portal_event){ 0 };
     return answered;
   }
-  // A call for an action or for the program is answered once, and that answer has to find room. So a host
-  // takes the call only while none of its own entries waits to be confirmed: the answer then finds the
-  // queue empty. Until then the call is not taken. It comes again, and so does the rest of the frame.
+  // A call for an action or for the application gets one reply, and that reply must find space. So a host
+  // accepts the call only while none of its own entries is waiting to be acknowledged: the reply then finds the
+  // queue empty. Until then, the call is not accepted. It is resent, and so is the rest of the frame.
   if (call && getFromState(c, hosted) && getFromState(c, count)) {
     *event = (portal_event){ 0 };
     return false;
@@ -401,9 +405,10 @@ bool portal_op_take(portal_connection *c, const portal_piece *entry, portal_even
   setInState(c, sync, entry->index);
   portal_exposed *exposed = call && getFromState(c, hosted) ? named(core, getFromState(c, name)) : NULL;
   if (exposed && getFromState(exposed, actions).count) {
-    // The action runs, with the pointer its actions were exposed with, and what it gives is queued as the core's
-    // own answers are: the program is told nothing of the call. A call that names no action is unknown. An answer
-    // that cannot be queued, as it fits no frame or a call the action made left no room, is failed.
+    // The action runs with the pointer its actions were exposed with, and its result is queued like the core's
+    // own answers: the application is not notified of the call. A call that names no action gets unknown. An
+    // answer that cannot be queued, because it fits in no frame or a call the action made left no space, becomes
+    // failed.
     const portal_actions *actions = &getFromState(exposed, actions);
     size_t at = 0;
     while (at < actions->count && !portal_is(entry->name, actions->actions[at].name)) at++;
@@ -414,36 +419,36 @@ bool portal_op_take(portal_connection *c, const portal_piece *entry, portal_even
     *event = (portal_event){ 0 };
     if (answers && !core->api->push(c, event, PORTAL_NONE, entry->index, code, body, core) && getFromState(c, handle))
       core->api->push(c, event, PORTAL_NONE, entry->index, PORTAL_FAILED, PORTAL_NONE, core);
-    return getFromState(c, handle) != 0; // over: when no number was left for the answer, the event holds PORTAL_CLOSE
+    return getFromState(c, handle) != 0; // ended: if no index was left for the answer, the event holds PORTAL_CLOSE
   }
   if (!entering) return true;
-  // An error means that I am not let in, and my ended frame passes it on. A payload is not read.
+  // An error means that this side is rejected, and its ended frame passes the error on. A payload is not read.
   if (event->code) {
     core->api->end(c, event, event->code, event->body, true, core);
     return false;
   }
   setInState(c, opened, true);
-  core->api->confirm(c, 1, core); // `@enter` is replied to: it goes
+  core->api->confirm(c, 1, core); // `@enter` has its reply, so it leaves the queue
   event->type = PORTAL_OPEN;
   event->ref.index = 0;
   event->body = PORTAL_NONE;
   return true;
 }
 
-// One piece of a frame. True: the next piece of the same frame is wanted. Nothing is kept between
-// two pieces: each names its connection by the frame's ids, which are ids, as the packager gives no
-// piece for bytes that are not a frame.
+// Processes one piece of a frame. Returns true if the next piece of the same frame is wanted. Nothing is kept
+// between two pieces: each identifies its connection by the frame's ids, which are valid ids, because the
+// packager produces no piece for bytes that are not a frame.
 bool portal_op_receive(const portal_piece *piece, portal_event *event, portals_core *core) {
   portal_connection *c = find(core, piece->to, piece->from);
-  if (c && getFromState(c, hosted) && getFromState(c, who) != piece->who) return false; // the right ids, but the medium vouches for someone else
+  if (c && getFromState(c, hosted) && getFromState(c, who) != piece->who) return false; // the right ids, but the ether reports a different sender
   if (piece->kind == PORTAL_PIECE_HEAD) return core->api->start(c, piece, event, core);
   if (piece->kind != PORTAL_PIECE_ENDED) return core->api->take(c, piece, event, core);
-  // The ended frame ends the connection, and nothing answers it.
+  // The ended frame ends the connection, and nothing responds to it.
   if (c) core->api->end(c, event, piece->code - 1u < PORTAL_TIMEOUT ? (portal_code)piece->code : PORTAL_FAILED, piece->body, false, core);
   return false;
 }
 
-// ───────────────────────────────── the program's side ────────────────────────
+// ───────────────────────────────── the application's side ────────────────────
 
 bool portal_op_expose(const char *name, const char *description, portal_actions actions, const void *context, portals_core *core) {
   portal_bytes text = portal_bytes_of(name);
@@ -492,22 +497,24 @@ uint32_t portal_op_enter(const char *name, uint32_t link, portals_core *core) {
   for (size_t i = 0; i < 16; i++) getFromState(c, id)[i] = "0123456789abcdef"[core->api->random() & 15]; // 64 random bits, as 16 hex digits
   setInState(c, id_length, 16);
   if (!core->api->push(c, NULL, portal_bytes_of("@enter"), 0, PORTAL_OK, PORTAL_NONE, core)) {
-    setInState(c, handle, 0); // the name does not fit a frame
+    setInState(c, handle, 0); // the name does not fit in a frame
     return 0;
   }
   core->api->etherListen(id_of(c), link, core);
   return getFromState(c, handle);
 }
 
-// A host does not call a reserved name on its visitor. The visitor answers it only with unknown, and that
-// answer waits for room behind the visitor's own calls, which the host takes only once its own call is confirmed.
+// A host does not call a reserved name on its visitor. The visitor would only reply to it with unknown, and that
+// reply waits for space behind the visitor's own calls, which the host accepts only once its own call is
+// acknowledged.
 uint32_t portal_op_call(uint32_t connection, const char *method, portal_bytes payload, portals_core *core) {
   portal_connection *c = held(core, connection);
   if (!c || (getFromState(c, hosted) && method[0] == '@')) return 0;
   return core->api->push(c, NULL, portal_bytes_of(method), 0, PORTAL_OK, payload, core) ? getFromState(c, next) - 1 : 0;
 }
 
-// An answer that finds no room while none of mine waits to be confirmed can never fit: failed takes its place.
+// A reply that finds no space while no entry of this side is waiting to be acknowledged can never fit, so
+// failed takes its place.
 bool portal_op_reply(const portal_ref *ref, portal_code code, portal_bytes body, portals_core *core) {
   portal_connection *c = held(core, ref->connection);
   if (!c) return false;
@@ -527,9 +534,9 @@ void portal_op_flush(portals_core *core) {
   }
 }
 
-// Marks what is not confirmed, to be said again, on every connection, quiet or not. It is the
+// Marks unacknowledged entries to be resent, on every connection, quiet or not. It is the
 // core's only clock: a host counts the calls since each visitor's last frame, up to PORTAL_QUIET_TICKS. A
-// visitor's own connection is marked with no count.
+// visitor's own connection is marked without a count.
 void portal_op_repeat(portals_core *core) {
   for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
     portal_connection *c = &getFromState(core, connections)[i];
@@ -540,8 +547,8 @@ void portal_op_repeat(portals_core *core) {
 }
 
 // ───────────────────────────────── the ether's side ──────────────────────────
-// A frame becomes pieces through `unpack`, and each piece goes to `receive`, until one is not wanted. A link that
-// is over ends its connections through `end`, in one pass, and sends nothing.
+// `unpack` splits a frame into pieces, and each piece goes to `receive`, until a piece is not wanted. A link that
+// has ended ends its connections through `end`, in one pass, and sends nothing.
 
 portal_arrival portal_arrive(uint32_t link, uint32_t who, const uint8_t *frame, size_t length) {
   return (portal_arrival){ { frame, frame ? frame + length : frame }, { .link = link, .who = who } };

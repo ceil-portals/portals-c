@@ -2,17 +2,17 @@
 // SPDX-License-Identifier: MIT
 
 // The Bluetooth LE ether: frames cut into packets and joined again, the four functions of an ether over the
-// links of a stack, and what makes one. ether-ble.h says what each function does.
+// links of a stack, and the function that sets one up. ether-ble.h describes each function.
 #include "ether-ble.h"
 
-// The limits the code relies on: this line does not compile when one of them is broken.
+// The limits the code relies on: this line does not compile if one of them is broken.
 typedef char ether_ble_limits[ETHER_BLE_MAX_LINKS >= 1 && ETHER_BLE_FRAME_SIZE >= 1 && ETHER_BLE_PACKET_SIZE >= 2 ? 1 : -1];
 
 // ───────────────────────────────── packets ───────────────────────────────────
 
 size_t ether_ble_cut_next(ether_ble_cut *cut, const uint8_t *frame, size_t length, uint8_t *packet, size_t room) {
   size_t left = length - cut->at;
-  // What is left has to fit the places that are left, at this room.
+  // The rest of the frame must fit in the places that are left, at this `room`.
   if (room < 2 || !left || (left - 1) / (room - 1) >= (size_t)ETHER_BLE_MAX_PACKETS - cut->place) return 0;
   size_t size = left < room - 1 ? left : room - 1;
   packet[0] = (uint8_t)(cut->place | (size == left ? ETHER_BLE_LAST : 0u));
@@ -28,8 +28,8 @@ bool ether_ble_join(ether_ble_joined *joined, const uint8_t *packet, size_t size
     joined->place = 0;
     joined->open = true;
   }
-  // A frame goes on with a packet that has bytes, at the place that is due, while it fits. Otherwise it is
-  // dropped, and packets are passed over until the next place 0.
+  // A frame continues with a packet that has bytes, at the expected place, as long as it fits. Otherwise it is
+  // dropped, and packets are skipped until the next place 0.
   joined->open = joined->open && size > 1 && (packet[0] & ETHER_BLE_PLACE) == joined->place &&
                  size - 1 <= joined->capacity - joined->length;
   if (!joined->open) return false;
@@ -41,9 +41,10 @@ bool ether_ble_join(ether_ble_joined *joined, const uint8_t *packet, size_t size
 }
 
 // ───────────────────────────────── the ether ─────────────────────────────────
-// A place that a link takes again starts with nothing joined, so freeing it forgets what was half joined there.
+// A slot that a link takes again starts with nothing joined, so freeing it discards any partly joined frame there.
 
-// The place of a link: its own, or else a free one. ETHER_BLE_MAX_LINKS: neither, or the link is 0.
+// Returns the slot of a link: its own, or else a free one, or ETHER_BLE_MAX_LINKS if there is neither or the link
+// is 0.
 static size_t place(const ether_ble *ble, uint32_t link) {
   size_t spare = ETHER_BLE_MAX_LINKS;
   for (size_t i = 0; link && i < ETHER_BLE_MAX_LINKS; i++) {

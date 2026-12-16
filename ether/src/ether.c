@@ -1,8 +1,9 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// What joins an ether to the portals core: plugging it in, what the program is told, one turn of the loop, the
-// three ether members of the core's table, and what an ether hands on from its poll. ether.h says what each does.
+// What connects an ether to the portals core: plugging it in, the application's event callback, one iteration of
+// the loop, the three ether members of the core's table, and what an ether passes on from its poll. ether.h
+// describes each one.
 #include "ether.h"
 
 bool ether_plug(ether *e, portals_core *core, const portal_api *api) {

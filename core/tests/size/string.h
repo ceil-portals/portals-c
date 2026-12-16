@@ -1,7 +1,7 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Stands in for the C library's <string.h>, which a bare processor target does not bring.
+// A stub for the C library's <string.h>, which a bare-metal target does not provide.
 #pragma once
 #include <stddef.h>
 void *memcpy(void *, const void *, size_t);

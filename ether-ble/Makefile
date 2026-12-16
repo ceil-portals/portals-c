@@ -1,9 +1,9 @@
-# The Bluetooth LE ether in C: its three tries, the fixture, and its size on a small processor.
+# The Bluetooth LE ether in C: its three tests, the fixture, and its size on a small processor.
 #
-#   make test     builds the three tries under the memory checkers, and runs them: packets and the fixture,
-#                 the ether end to end over a made-up stack, and the Zephyr port against stand-ins
-#   make fixture  writes conformance/packets.json again, from the cases of the first try
-#   make size     code size and RAM of the BLE ether on a Cortex-M33 (needs a clang that has ARM targets)
+#   make test     builds the three tests under the sanitizers, and runs them: packets and the fixture,
+#                 the ether end to end over a fake stack, and the Zephyr port against stubs
+#   make fixture  rewrites conformance/packets.json from the test cases of the first test
+#   make size     code size and RAM of the BLE ether on a Cortex-M33 (needs a clang with ARM targets)
 #   make clean
 #
 #   BUILD=dir     where the built files go (default: build)
@@ -31,15 +31,15 @@ $(BUILD)/packets: tests/packets.c $(BASE)
 	@mkdir -p $(BUILD)
 	@$(CC) -std=c99 $(STRICT) $(CHECKED) $(CORE) $(ETHER) src/ether-ble.c tests/packets.c -o $@
 
-# Two places for connections and two for links: a place that is not given back shows within three rounds,
-# and a third link finds none.
+# Two connection slots and two link slots: a slot that is not freed shows up within three rounds, and a
+# third link finds no free slot.
 $(BUILD)/ends: tests/ends.c tests/try.h $(BASE)
 	@mkdir -p $(BUILD)
 	@$(CC) -std=c99 $(STRICT) $(CHECKED) -DPORTAL_MAX_CONNECTIONS=2 -DETHER_BLE_MAX_LINKS=2 -DPORTAL_FRAME_SIZE=1024 \
 	  $(CORE) $(ETHER) src/ether-ble.c tests/ends.c -o $@
 
-# Zephyr's headers are the stand-ins in tests/zephyr, and Zephyr's configuration is given with -D. One place for
-# a link, and two Bluetooth connections, so that a place given back shows.
+# Zephyr's headers are the stubs in tests/zephyr, and Zephyr's configuration is set with -D. One link slot, and
+# two Bluetooth connections, so that a freed slot shows up.
 STANDINS = tests/zephyr/zephyr.c $(wildcard tests/zephyr/zephyr/*.h tests/zephyr/zephyr/bluetooth/*.h)
 $(BUILD)/port: tests/port.c tests/try.h zephyr/ether-ble-zephyr.c zephyr/ether-ble-zephyr.h $(STANDINS) $(BASE)
 	@mkdir -p $(BUILD)
@@ -47,8 +47,8 @@ $(BUILD)/port: tests/port.c tests/try.h zephyr/ether-ble-zephyr.c zephyr/ether-b
 	  -DPORTAL_FRAME_SIZE=512 $(CORE) $(ETHER) src/ether-ble.c zephyr/ether-ble-zephyr.c tests/zephyr/zephyr.c \
 	  tests/port.c -o $@
 
-# The BLE ether alone, built for a bare Cortex-M33, and one of it. The core's
-# tests/size/string.h stands in for the C library. On a Mac the llvm tools are reached through xcrun.
+# The BLE ether on its own, built for a bare Cortex-M33, and one instance of it. The core's
+# tests/size/string.h replaces the C library. On a Mac the llvm tools are run through xcrun.
 ARM = --target=thumbv8m.main-none-eabi -mcpu=cortex-m33 -mthumb -ffreestanding -Os -I$(C)/tests/size -std=c99 $(STRICT) $(LIMITS)
 LLVM ?= $(shell command -v xcrun)
 

@@ -1,10 +1,10 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tries the stream ether of ether-stream.h: a host and a visitor, each a core over a stream ether, joined by a
-// pipe in memory whose bytes the try can hold back, give back a byte at a time, add to, and close. Each side
-// runs the loop of ether.h, ether_step, and where a check counts polls the try polls one side itself. Each thing
-// checked is one line. It ends with 1 when one is not right.
+// Tests the stream ether of ether-stream.h: a host and a visitor, each a core over a stream ether, connected by
+// a pipe in memory whose bytes the test can hold back, release a byte at a time, add to, and close. Each side
+// runs the loop of ether.h, ether_step, and where a test counts polls, the test polls one side itself. Each test
+// prints one line. It exits with 1 if any test fails.
 #include "ether-stream.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -26,26 +26,26 @@ static bool check(bool ok, const char *format, ...) {
 
 // ── the pipe in memory ───────────────────────────────────────────────────────
 
-// One end of the pipe: the bytes that arrived at it and were not read yet, and what its stream ether asked of it.
+// One end of the pipe: the bytes that arrived at it and have not been read yet, and the calls its stream ether made.
 typedef struct end end;
 struct end {
   end *other;             // where the bytes it puts arrive
   uint8_t bytes[1 << 17]; // what arrived, oldest first
   size_t count;
-  bool closing;           // once what arrived is read, `get` answers that the stream closed, once
-  unsigned gets, puts;    // the calls of get and of put
-  unsigned waited;        // the calls of get that found nothing while they could wait: each would wait its time out
+  bool closing;           // once what arrived is read, `get` reports that the stream closed, once
+  unsigned gets, puts;    // the calls to get and to put
+  unsigned waited;        // the calls to get that found nothing while allowed to wait: each would wait its full timeout
 };
 
 static end host_end, visitor_end;
 
 static void give(end *to, const uint8_t *bytes, size_t length) {
-  if (length > sizeof to->bytes - to->count) exit(3); // the try's pipe is too small
+  if (length > sizeof to->bytes - to->count) exit(3); // the test's pipe is too small
   memcpy(to->bytes + to->count, bytes, length);
   to->count += length;
 }
 
-// What waits at an end, taken out, to be given back a part at a time.
+// Takes out what is waiting at an end, to be put back a part at a time.
 static size_t take_out(end *from, uint8_t *into) {
   size_t length = from->count;
   memcpy(into, from->bytes, length);
@@ -77,14 +77,14 @@ static void put(ether_stream *stream, const uint8_t *bytes, size_t length) {
 
 static portals_core host, visitor;
 
-// What each side's handle was told, and what reached its core: the core's context.
+// What each side's handle callback received, and what reached its core: the core's context.
 typedef struct {
-  unsigned reached;        // the frames handed to the core
-  uint32_t who;            // who the latest call into what this side exposes came from
+  unsigned reached;        // the frames passed to the core
+  uint32_t who;            // the sender of the latest call into what this side exposes
   unsigned opens, closes;
   portal_code closed_with; // the latest close: its code and message
   char closed_saying[48];
-  uint32_t asked;          // the call this side waits for, and what came back for it
+  uint32_t asked;          // the call this side is waiting for, and its reply
   unsigned replies;
   portal_code code;
   size_t length;
@@ -92,7 +92,7 @@ typedef struct {
 } told;
 static told host_told, visitor_told;
 
-// The packager is asked first for a piece with nothing read yet, once for each frame handed to the core.
+// The packager is first called with a piece that has nothing read yet, once for each frame passed to the core.
 static bool unpack(portal_reader *from, portal_piece *piece, portals_core *core) {
   told *t = getFromState(core, context);
   t->reached += !piece->kind;
@@ -105,7 +105,7 @@ static bool allow(const portal_event *call, portals_core *core) {
   return true;
 }
 
-static uint32_t random32(void) { // enough for a try, not for a device
+static uint32_t random32(void) { // good enough for a test, not for a device
   static uint32_t seed = 2463534242u;
   seed ^= seed << 13;
   seed ^= seed >> 17;
@@ -115,7 +115,7 @@ static uint32_t random32(void) { // enough for a try, not for a device
 
 static const portal_api api = { ETHER_MEMBERS, .allow = allow, .random = random32, .unpack = unpack, .pack = portal_cbor_pack, PORTAL_OPERATIONS };
 
-// The lamp's one action: it answers its payload.
+// The lamp's one action: it returns its payload.
 static portal_code echo(const portal_event *call, portal_writer *answer, const void *context) {
   (void)context;
   portal_write_packed(answer, call->body);
@@ -142,7 +142,7 @@ static void handle(const portal_event *event, portals_core *core) {
 static ether_stream host_stream, visitor_stream;
 static ether *host_ether, *visitor_ether;
 
-// The visitor calls echo, and its frame leaves at once.
+// The visitor calls echo, and its frame is sent immediately.
 static void ask(uint32_t visit, portal_bytes payload) {
   visitor_told.asked = portal_call(&visitor, visit, "echo", payload);
   visitor_told.replies = 0;
@@ -154,7 +154,7 @@ static bool answered(portal_bytes body) {
   return t->asked && t->replies == 1 && t->code == PORTAL_OK && t->length == body.length && !memcmp(t->answer, body.at, body.length);
 }
 
-// The loop of ether.h, for each side once a step.
+// The loop of ether.h: each step runs it once for each side.
 static void steps(int count) {
   while (count-- > 0) {
     ether_step(host_ether, 1000);
@@ -162,7 +162,8 @@ static void steps(int count) {
   }
 }
 
-// One poll of the host, which hands on what arrived: true when bytes arrived, and `frames` were handed on.
+// One poll of the host, which passes on what arrived. Returns true if bytes arrived and `frames` frames were
+// passed on.
 static bool host_polls(unsigned frames) {
   unsigned reached = host_told.reached;
   return host_ether->poll(host_ether, 1000) && host_told.reached == reached + frames;
@@ -181,7 +182,7 @@ int main(void) {
   visitor_ether = ether_stream_init(&visitor_stream, get, put, frame_of_visitor, sizeof frame_of_visitor);
   host_stream.context = &host_end;
   visitor_stream.context = &visitor_end;
-  host_stream.who = 7; // the host's end vouches for its visitor as 7
+  host_stream.who = 7; // the host's end reports its visitor's identity as 7
   setInState(&host, context, &host_told);
   setInState(&visitor, context, &visitor_told);
   bool plain = host_ether == &host_stream.base && !host_ether->listen && !host_ether->unlisten;

@@ -1,0 +1,67 @@
+# The JSON packager
+
+A small C library for frames as JSON text. The paradigm defines each frame as bytes and as JSON text, and the text is how frames travel over HTTP. The library converts a frame between that text and the bytes that the portals core in `../core` reads and writes. The core, its table and your actions keep working with bytes, so one core can serve links that carry text and links that carry bytes at the same time.
+
+The library uses no heap, and needs `strtod` and `snprintf` from the C library.
+
+## Files
+
+| File | Description |
+| --- | --- |
+| `src/portals_json.h` | The whole API: the four functions that convert a frame or a value between JSON text and CBOR bytes |
+| `src/portals_json.c` | The JSON packager, used by an ether. The core does not need it |
+| `tests/json.c` | Tests the JSON packager, including against the paradigm's test cases and through a core |
+| `tests/convert.c` | `convert`, a command-line tool for testing the JSON packager from other programs. It converts each line of its input with the packager |
+| `Makefile` | `make test` |
+
+## Usage
+
+Add `src/portals_json.c` to your build with the core's `src/portals.c` and `src/cbor.c`, with both `src` folders on the include path, and include `portals_json.h`. Without the core's connections, the packager needs only the core's `src/cbor.c`.
+
+| Function | Description |
+| --- | --- |
+| `portal_json_to_frame(text, &frame)` | Unpacks a frame that arrived as JSON text into the bytes that the core reads. Returns false if the text is not a frame |
+| `portal_frame_to_json(frame, &text)` | Packs a frame that the core built into JSON text. Returns false if the bytes are not a frame, or if a call in it has no JSON form |
+| `portal_json_to_value(text, &value)` | Converts one value, such as a payload, from JSON text to bytes |
+| `portal_value_to_json(value, &text)` | Converts one value from bytes to JSON text |
+
+In an ether whose medium carries text, call them for each frame: `portal_json_to_frame` on arrival, before `portal_arrive`, and `portal_frame_to_json` in your `etherSend`:
+
+```c
+static void http_send(uint32_t link, const uint8_t *frame, size_t length, portals_core *core) {
+  uint8_t text[PORTAL_JSON_TEXT_SIZE(PORTAL_FRAME_SIZE)];
+  portal_writer w = PORTAL_WRITER(text);
+  if (portal_frame_to_json((portal_bytes){ frame, length }, &w)) http_respond(link, text, w.length);
+}
+
+uint8_t frame[PORTAL_JSON_FRAME_SIZE(sizeof body)]; // `body` holds the text that arrived
+portal_writer w = PORTAL_WRITER(frame);
+if (portal_json_to_frame((portal_bytes){ body, length }, &w)) {
+  portal_arrival arrival = portal_arrive(link, who, frame, w.length);
+  portal_event event;
+  while (portal_next(&core, &arrival, &event)) handle(&event);
+}
+```
+
+Each function writes to one of the core's writers, a `portal_writer`, which keeps counting after its capacity is reached. `PORTAL_JSON_TEXT_SIZE(n)` and `PORTAL_JSON_FRAME_SIZE(n)` are the largest result sizes for n bytes of input, so a buffer of that size always holds the result: up to 15 bytes of text for each byte of a frame, and up to 3 bytes of a frame for each byte of text.
+
+## Values
+
+A payload is any JSON value as text, and any CBOR value as bytes. When text is converted to bytes, a number written as an integer from -18446744073709551616 to 18446744073709551615 stays an integer. Any other number is read as a 64-bit float, and is written as an integer if it has no fractional part and is in that range (so `1.0` becomes 1), or else as a 64-bit float. When bytes are converted to text, a float becomes the shortest decimal that reads back as the same float, a byte string becomes an array of its bytes, and NaN and the infinities become `null`. Some values have no JSON form: a map key that is not a text string, a tag, `undefined` and the simple values other than `false`, `true` and `null`, an indefinite length, a text string that is not valid UTF-8, and lists and maps nested deeper than 64. A reply whose payload has no JSON form is written as the error `failed`, with the message `the value has no JSON form`.
+
+## Parts that cannot be read
+
+A part of a text frame that cannot be read, such as a `sync` that is not a number or an entry with no `index`, is written, at the same position, as bytes that the core cannot read. So the core decides what the paradigm's rules require, just as it does for a frame that arrives as bytes. `src/portals_json.h` and the top of `src/portals_json.c` describe every case.
+
+## Testing
+
+```sh
+make test        # runs the tests under the sanitizers, then the convert tool on one frame
+make test V=1    # the same, showing every test
+```
+
+The tests include the paradigm's test cases, so [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm) must be next to this repository, as `../../portals-paradigm` from this folder, or in the folder you specify with `PARADIGM=`.
+
+`make test` also builds `build/convert`, which converts each line of its standard input: `convert to-frame` reads lines of JSON text and prints each frame as hex, `convert to-json` does the reverse, and `convert value-to-bytes` and `convert value-to-json` do the same for one value. It prints `-` for a line if the function returns false.
+
+The tests need a C compiler. Build output goes to `build/`, or to the folder you specify with `BUILD=`.

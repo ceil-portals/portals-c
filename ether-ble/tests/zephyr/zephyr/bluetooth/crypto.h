@@ -1,7 +1,7 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// A stand-in for Zephyr's <zephyr/bluetooth/crypto.h>, for the tries on a desk computer: it is not Zephyr.
+// A stub for Zephyr's <zephyr/bluetooth/crypto.h>, for the tests on a development machine: it is not Zephyr.
 #ifndef STANDIN_CRYPTO_H
 #define STANDIN_CRYPTO_H
 
@@ -9,7 +9,7 @@
 
 int bt_rand(void *buf, size_t len);
 
-// For the tries: what bt_rand answers. 0: it gives random bytes. An error: it gives nothing.
+// For the tests: what bt_rand returns. With 0, it writes random bytes; with an error, it writes nothing.
 extern int standin_rand;
 
 #endif

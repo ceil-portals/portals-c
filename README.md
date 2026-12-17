@@ -7,7 +7,7 @@ Portals lets one compute environment reach another: a browser page, a server, a 
 | Folder | Description |
 | --- | --- |
 | [`core`](core) | The portals core: frames, connections and calls. The other four libraries are built on it |
-| [`env`](env) | The env, the standard type for what you expose: named properties that are read with `get`, written with `set`, called with `call`, and described by `schema` |
+| [`env`](env) | The env, the standard type for what you expose: named properties that are read with `get`, written with `set`, called with `call`, described by `schema`, and observed with `observe` |
 | [`ether`](ether) | The ether, which carries the frames: the interface every ether has, how to plug one into a core, and the stream ether, for a pipe or a serial port |
 | [`ether-ble`](ether-ble) | The Bluetooth LE ether, and its port for Zephyr |
 | [`packager-json`](packager-json) | The JSON packager: converts a frame between JSON text and the bytes that the core reads and writes, for an ether whose medium carries text |
@@ -105,6 +105,8 @@ Set each one with `-D`, with the same value for every file of the build.
 | `PORTAL_ID_SIZE` | 36 | The longest visitor id a core can store; by default the longest id the frames allow. An id is 1 to 36 characters, each a single byte from `!` to `~` |
 | `PORTAL_QUIET_TICKS` | 8 | Calls of `portal_tick` without a frame from a visitor, after which its connection is quiet |
 | `PORTAL_ENV_MAX_INPUTS` | 8 | The maximum number of values an env function takes as input |
+| `PORTAL_ENV_MAX_OBSERVED` | 4 | The maximum number of observations that an env holds at the same time |
+| `PORTAL_ENV_PATH_SIZE` | 64 | The largest path, in bytes, that a change notification of an env carries |
 | `ETHER_BLE_MAX_LINKS` | 1 | Bluetooth connections served at the same time |
 | `ETHER_BLE_FRAME_SIZE` | 512 | The largest frame the Bluetooth LE ether accepts |
 | `ETHER_BLE_PACKET_SIZE` | 244 | The largest packet it sends |

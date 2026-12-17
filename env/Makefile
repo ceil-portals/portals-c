@@ -1,8 +1,9 @@
-# The env in C: its two tests.
+# The env in C: its three tests.
 #
-#   make test     builds the two tests under the sanitizers, and runs them: the env on its own,
-#                 then the env and a visitor through the portals core. Then it checks that the rows
-#                 in tests/alone.c that the compiler must reject do not compile
+#   make test     builds the three tests under the sanitizers, and runs them: the env on its own,
+#                 then the env and a visitor through the portals core, then an env that two visitors
+#                 observe. Then it checks that the rows in tests/alone.c that the compiler must
+#                 reject do not compile
 #   make clean
 #
 #   BUILD=dir     where the built files go (default: build)
@@ -15,9 +16,10 @@ CHECKED = -std=c99 -Wall -Wextra -Wpedantic -Wconversion -Werror -g -O1 -fsaniti
 # compiler's error about that row must contain.
 REFUSED = 1:writable 2:call 3:incompatible
 
-test: $(BUILD)/alone $(BUILD)/try
+test: $(BUILD)/alone $(BUILD)/try $(BUILD)/observe
 	@$(BUILD)/alone
 	@$(BUILD)/try
+	@$(BUILD)/observe
 	@for row in $(REFUSED); do n=$${row%%:*}; word=$${row#*:}; \
 	  if $(CC) $(CHECKED) -fsyntax-only -DREFUSE=$$n -Isrc -I$(C)/src tests/alone.c > $(BUILD)/refused.log 2>&1; then \
 	    echo "  FAIL  alone.c with -DREFUSE=$$n builds"; exit 1; \
@@ -36,7 +38,12 @@ $(BUILD)/try: tests/try.c tests/try.h src/portals_env.c src/portals_env.h $(C)/s
 	@mkdir -p $(BUILD)
 	@$(CC) $(CHECKED) -DPORTAL_FRAME_SIZE=512 -Isrc -I$(C)/src $(C)/src/portals.c $(C)/src/cbor.c src/portals_env.c tests/try.c -o $@
 
+# An observed env and two visitors, with the default limits. It holds the code of the README's section on `observe`.
+$(BUILD)/observe: tests/observe.c tests/try.h src/portals_env.c src/portals_env.h $(C)/src/portals.c $(C)/src/cbor.c $(C)/src/portals.h
+	@mkdir -p $(BUILD)
+	@$(CC) $(CHECKED) -Isrc -I$(C)/src $(C)/src/portals.c $(C)/src/cbor.c src/portals_env.c tests/observe.c -o $@
+
 clean:
-	rm -rf $(BUILD)/alone $(BUILD)/alone.dSYM $(BUILD)/try $(BUILD)/try.dSYM $(BUILD)/refused.log
+	rm -rf $(BUILD)/alone $(BUILD)/alone.dSYM $(BUILD)/try $(BUILD)/try.dSYM $(BUILD)/observe $(BUILD)/observe.dSYM $(BUILD)/refused.log
 
 .PHONY: test clean

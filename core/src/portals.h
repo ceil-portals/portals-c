@@ -112,7 +112,7 @@
 
 #ifndef PORTALS_H
 #define PORTALS_H
-#define PORTALS_VERSION "0.1.2"
+#define PORTALS_VERSION "0.1.4"
 #define PORTALS_FRAMES 1 // the version of the frames, as the paradigm numbers them
 
 #include <stdbool.h>

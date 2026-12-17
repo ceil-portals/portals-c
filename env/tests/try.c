@@ -122,6 +122,7 @@ static const exchange exchanges[] = {
   { "set", "[['on'], 1]", PORTAL_FAILED, NULL },
   { "call", "[['nothing']]", PORTAL_UNKNOWN, NULL },
   { "call", "[['color', 'hue'], 1]", PORTAL_DENIED, NULL },
+  { "observe", "[['on']]", PORTAL_UNKNOWN, NULL }, // the lamp, defined with PORTAL_ENV, cannot be observed
   // payloads of another form
   { "get", NULL, PORTAL_UNKNOWN, NULL },
   { "get", "'model'", PORTAL_UNKNOWN, NULL },

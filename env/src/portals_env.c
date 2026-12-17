@@ -1,9 +1,10 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// The env: the four functions declared in portals_env.h, served from the application's rows, the check that
-// every row can be served, and the four as the actions the core runs. A path, a value and a payload come from
-// the other side: they are read only with the core's reader, and a name is only compared, in full, with the keys.
+// The env: the five functions declared in portals_env.h, served from the application's rows, the check that
+// every row can be served, the changes and their notifications, and the five as the actions the core runs. A
+// path, a value and a payload come from the other side: they are read only with the core's reader, and a name is
+// only compared, in full, with the keys.
 #include "portals_env.h"
 
 static const char *const types[] = { "number", "string", "boolean", "function", "object" }; // by a row's `type`
@@ -153,6 +154,36 @@ static bool fill(const portal_env_row *input, portal_bytes payload, portal_env_v
   return r.at && r.at == r.end;
 }
 
+// Returns how many levels below `at` the row `row` is: 0 if it is `at`, or -1 if it is not there. The places
+// below a row are the rows of its objects: a function's input and output are not places of the env.
+static int depth(const portal_env_row *at, const portal_env_row *row) {
+  for (size_t i = 0; at != row && at->any.type == PORTAL_ENV_TYPE_OBJECT && i < at->object.count; i++) {
+    int below = depth(at->object.children[i], row);
+    if (below >= 0) return below + 1;
+  }
+  return at == row ? 0 : -1;
+}
+
+// Records a change at `row` for every observation of a place at it, above it or under it. An observation keeps
+// one change: a second, different one makes it a change of the observed place itself.
+static void mark(const portal_env *env, const portal_env_row *row) {
+  for (size_t i = 0; env->observers && i < PORTAL_ENV_MAX_OBSERVED; i++) {
+    portal_env_observation *o = &env->observers->list[i];
+    if (o->connection && (depth(o->row, row) >= 0 || depth(row, o->row) >= 0)) o->changed = !o->changed || o->changed == row ? row : o->row;
+  }
+}
+
+// Writes the path of `row`: the names from the env down to it.
+static void write_path(const portal_env *env, const portal_env_row *row, portal_writer *w) {
+  portal_write(w, PORTAL_LIST, (uint32_t)depth(env->root, row));
+  for (const portal_env_row *at = env->root; at != row;) {
+    size_t i = 0;
+    while (depth(at->object.children[i], row) < 0) i++;
+    at = at->object.children[i];
+    portal_write_text(w, at->any.key);
+  }
+}
+
 bool portal_env_complete(const portal_env *env) {
   return whole(env->root);
 }
@@ -171,7 +202,7 @@ portal_code portal_env_get(const portal_env *env, portal_bytes path, portal_writ
 }
 
 // A value that is set goes to `.set` first, which may reject it, then to `.at`. A string that does not fit
-// in its `.size` with its terminating zero is rejected before that.
+// in its `.size` with its terminating zero is rejected before that. A value that is not rejected is a change.
 portal_code portal_env_set(const portal_env *env, portal_bytes path, portal_bytes value) {
   const portal_env_row *at = find_row(env, path);
   portal_reader r = portal_reader_of(value);
@@ -189,6 +220,7 @@ portal_code portal_env_set(const portal_env *env, portal_bytes path, portal_byte
     memcpy(at->string.at, v.string, v.length);
     at->string.at[v.length] = 0;
   }
+  if (taken) mark(env, at);
   return taken ? PORTAL_OK : PORTAL_FAILED;
 }
 
@@ -205,10 +237,39 @@ portal_code portal_env_call(const portal_env *env, portal_bytes path, portal_byt
   return PORTAL_OK;
 }
 
+// An observation is found by its connection and its row, and a new one takes the first free slot.
+portal_code portal_env_observe(const portal_env *env, uint32_t observer, portal_bytes path, bool stop) {
+  const portal_env_row *at = env->observers ? find_row(env, path) : NULL;
+  portal_env_observation *spare = NULL;
+  if (!at) return PORTAL_UNKNOWN;
+  if (at->any.type == PORTAL_ENV_TYPE_FUNCTION) return PORTAL_DENIED; // a function has no value
+  if (!observer) return PORTAL_FAILED;
+  for (size_t i = 0; i < PORTAL_ENV_MAX_OBSERVED; i++) {
+    portal_env_observation *o = &env->observers->list[i];
+    if (o->connection == observer && o->row == at) {
+      if (stop) *o = (portal_env_observation){ .connection = 0 };
+      return PORTAL_OK;
+    }
+    if (!o->connection && !spare) spare = o;
+  }
+  if (stop) return PORTAL_OK; // it is not observed
+  if (!spare) return PORTAL_FAILED;
+  *spare = (portal_env_observation){ .connection = observer, .row = at };
+  return PORTAL_OK;
+}
+
+bool portal_env_changed_at(const portal_env *env, const char *const *names, size_t count) {
+  const portal_env_row *at = env->root;
+  for (size_t i = 0; at && i < count; i++) at = row_named(at, portal_bytes_of(names[i]));
+  if (!at || at->any.type == PORTAL_ENV_TYPE_FUNCTION) return false;
+  mark(env, at);
+  return true;
+}
+
 // ───────────────────────────────── through the core ──────────────────────────
 
-// `set` takes [path, value], and `call` [path] or [path, payload]: splits the body into the path and what
-// follows it. Returns how many items the list has, or 0 if it has another form.
+// `set` takes [path, value], `call` [path] or [path, payload], and `observe` [path] or [path, stop]: splits the
+// body into the path and what follows it. Returns how many items the list has, or 0 if it has another form.
 static uint32_t apart(portal_bytes body, portal_bytes *path, portal_bytes *after) {
   portal_reader r = portal_reader_of(body);
   uint32_t items = portal_read(&r, PORTAL_LIST);
@@ -219,7 +280,7 @@ static uint32_t apart(portal_bytes body, portal_bytes *path, portal_bytes *after
   return r.at && items == (after->length ? 2u : 1u) ? items : 0;
 }
 
-// The four actions as the core runs them, each calling the function above of the same name.
+// The five actions as the core runs them, each calling the function above of the same name.
 static portal_code run_schema(const portal_event *call, portal_writer *answer, const void *env) {
   (void)call;
   return portal_env_schema(env, answer);
@@ -241,11 +302,59 @@ static portal_code run_call(const portal_event *call, portal_writer *answer, con
   return items ? portal_env_call(env, path, items == 2 ? payload : PORTAL_NONE, answer) : PORTAL_UNKNOWN;
 }
 
+// The observer is the caller's connection, which is never 0, so failed means that the table is full.
+static portal_code run_observe(const portal_event *call, portal_writer *answer, const void *env) {
+  portal_bytes path, flag;
+  uint32_t items = apart(call->body, &path, &flag);
+  portal_reader r = portal_reader_of(flag);
+  bool stop = items == 2 && portal_read_bool(&r);
+  if (!items || (items == 2 && (!r.at || r.at != r.end))) return PORTAL_UNKNOWN;
+  portal_code code = portal_env_observe(env, call->ref.connection, path, stop);
+  if (code == PORTAL_FAILED) portal_write_text(answer, "too many observations");
+  return code;
+}
+
 // portal_env_complete, for the env that the core passes in.
 static bool answerable(const void *env) {
   return portal_env_complete(env);
 }
 
-static const portal_action actions[] = { { "schema", run_schema }, { "get", run_get }, { "set", run_set }, { "call", run_call } };
+static const portal_action actions[] = { { "schema", run_schema }, { "get", run_get }, { "set", run_set }, { "call", run_call },
+                                         { "observe", run_observe } };
 
 const portal_actions portal_env_actions = { "env", actions, sizeof actions / sizeof *actions, answerable };
+
+// A connection that the core no longer holds has ended, in whatever way: its observations are removed. A change
+// goes to an observer's connection with its path, and every observation of that connection whose change is at
+// that path or under it is then notified, by the same call.
+void portal_env_notify(const portal_env *env, portals_core *core) {
+  static const uint8_t everything[] = { 0x80 }; // [], the path of the env itself
+  for (size_t i = 0; env->observers && i < PORTAL_ENV_MAX_OBSERVED; i++) {
+    portal_env_observation *o = &env->observers->list[i];
+    if (!o->connection) continue;
+    size_t slot = 0;
+    while (slot < PORTAL_MAX_CONNECTIONS && getFromState(&getFromState(core, connections)[slot], handle) != o->connection) slot++;
+    if (slot == PORTAL_MAX_CONNECTIONS) *o = (portal_env_observation){ .connection = 0 };
+    if (!o->changed) continue;
+    uint8_t room[PORTAL_ENV_PATH_SIZE];
+    portal_writer w = PORTAL_WRITER(room);
+    const portal_env_row *sent = o->changed;
+    write_path(env, sent, &w);
+    portal_bytes path = portal_written(&w);
+    uint32_t index = portal_call(core, o->connection, "changed", path.at ? path : (portal_bytes){ everything, sizeof everything });
+    for (size_t j = 0; index && j < PORTAL_ENV_MAX_OBSERVED; j++) {
+      portal_env_observation *same = &env->observers->list[j];
+      if (same->connection != o->connection || !same->changed || depth(sent, same->changed) < 0) continue;
+      same->changed = NULL;
+      same->index = index;
+    }
+  }
+}
+
+void portal_env_event(const portal_env *env, const portal_event *event) {
+  bool removes = event->type == PORTAL_REPLY && (event->code == PORTAL_UNKNOWN || event->code == PORTAL_GONE);
+  for (size_t i = 0; removes && env->observers && i < PORTAL_ENV_MAX_OBSERVED; i++) {
+    portal_env_observation *o = &env->observers->list[i];
+    if (o->connection == event->ref.connection && o->index == event->ref.index) *o = (portal_env_observation){ .connection = 0 };
+  }
+}

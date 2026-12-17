@@ -1,10 +1,10 @@
 # The env
 
-A small C library for envs. An env is the standard type of what portals expose, `"env"` on the wire. It holds named properties: values that are read and written, functions that are called, and objects that have properties of their own. You define an env in one statement, with a row for each property, and the library implements the type's four actions from those rows and reads and writes the CBOR. Each value is stored in one of your variables, which its row points to. For values that must be computed, validated or forwarded, you provide getter and setter callbacks.
+A small C library for envs. An env is the standard type of what portals expose, `"env"` on the wire. It holds named properties: values that are read and written, functions that are called, and objects that have properties of their own. You define an env in one statement, with a row for each property, and the library implements the type's actions from those rows and reads and writes the CBOR. Each value is stored in one of your variables, which its row points to. For values that must be computed, validated or forwarded, you provide getter and setter callbacks. An env can also be observed: a visitor asks to be notified of changes, and the env calls the visitor after each change.
 
-The rows are constant, so on a small device they stay in flash, and the only part of an env in RAM is your own variables. The library allocates nothing.
+The rows are constant, so on a small device they stay in flash, and the only part of an env in RAM is your own variables. An env that can be observed, defined with `PORTAL_ENV_OBSERVED`, also keeps one table of its observations in RAM. The library allocates nothing.
 
-The env can be used on its own: it is four plain functions, which need only the CBOR reader and writer of the portals core in `../core`. Through the core, the same four functions are the env's actions, `portal_env_actions`, so that other programs can enter the env and call them.
+The env can be used on its own: it is four plain functions, which need only the CBOR reader and writer of the portals core in `../core`. Through the core, the same four functions are the env's actions, `portal_env_actions`, so that other programs can enter the env and call them, and a fifth action, `observe`, notifies them of changes.
 
 ## An env
 
@@ -153,10 +153,11 @@ A path is a list of names leading down from the env, such as `["limits", "high"]
 | `get` | a path | The value at the path. For an object, a map of its properties' values by name, recursively | `unknown`, `denied` |
 | `set` | `[path, value]` | Nothing | `unknown`, `denied`, `failed` |
 | `call` | `[path]` or `[path, payload]` | The function's result, or nothing | `unknown`, `denied`, `failed`, or the code of the function's error |
+| `observe` | `[path]`, `[path, false]` or `[path, true]` | Nothing | `unknown`, `denied`, `failed` |
 
-- `unknown`: nothing exists at the path, or the path is not a list of strings. Through the core, a payload of another form also results in `unknown`.
-- `denied`: the operation is not possible on what is at the path. A function has no value to get or set, an object cannot be set as a whole, a row that cannot be set is not set, and only a function can be called.
-- `failed`: the value is rejected, or the function failed and its message says why. Through the core, a result that does not fit also results in `failed`.
+- `unknown`: nothing exists at the path, the path is not a list of strings, or, for `observe`, the env cannot be observed. Through the core, a payload of another form also results in `unknown`.
+- `denied`: the operation is not possible on what is at the path. A function has no value to get, set or observe, an object cannot be set as a whole, a row that cannot be set is not set, and only a function can be called.
+- `failed`: the value is rejected, the function failed and its message says why, or the env holds as many observations as it can. Through the core, a result that does not fit also results in `failed`.
 
 A map of values omits functions, since a function has no value.
 
@@ -202,7 +203,7 @@ For the thermostat above, the schema is:
 
 ## The env on its own
 
-Add `src/portals_env.c` and the core's `src/cbor.c` to your build, with both `src` folders on the include path, and include `portals_env.h`. The four actions are four functions:
+Add `src/portals_env.c` and the core's `src/cbor.c` to your build, with both `src` folders on the include path, and include `portals_env.h`. The actions `schema`, `get`, `set` and `call` are four functions:
 
 ```c
 portal_code portal_env_schema(const portal_env *env, portal_writer *into);
@@ -237,13 +238,85 @@ Every byte of a path, a value or a payload may come from another program. The li
 
 ## Through the portals core
 
-Also add the core's `src/portals.c`. Expose the env with the type's four actions, and with the env as the pointer that the core passes to them:
+Also add the core's `src/portals.c`. Expose the env with the type's actions, and with the env as the pointer that the core passes to them:
 
 ```c
 portal_expose(&core, "thermostat", "a thermostat", portal_env_actions, &thermostat);
 ```
 
-The core then handles every call into the env itself: a call to `schema`, `get`, `set` or `call`, with the payload shown in [The actions](#the-actions), runs the function of the same name, and its result is the reply. Any other name results in `unknown`. `@describe` returns `{ "id": "thermostat", "description": "a thermostat", "type": "env", "actions": {} }`. `portal_expose` returns false if the env is not complete, in addition to the core's own reasons. Access is decided by the `allow` member of the core's table: a core whose table has no `allow` denies every visitor.
+The core then handles every call into the env itself: a call to `schema`, `get`, `set`, `call` or `observe`, with the payload shown in [The actions](#the-actions), runs the function of the same name, and its result is the reply. Any other name results in `unknown`. `@describe` returns `{ "id": "thermostat", "description": "a thermostat", "type": "env", "actions": {} }`. `portal_expose` returns false if the env is not complete, in addition to the core's own reasons. Access is decided by the `allow` member of the core's table: a core whose table has no `allow` denies every visitor.
+
+## Change notifications: `observe`
+
+A visitor can ask to be notified when something in an env changes. It calls `observe` with the path of a place, and after each change at that place, above it or under it, the env calls the visitor's action `changed` with the path that changed. A notification carries the path only, a list of names, never the value: the visitor calls `get` to read the new value.
+
+| Payload of `observe` | Description |
+| --- | --- |
+| `[path]` or `[path, false]` | Starts observing the place at the path. Starting twice counts as one observation |
+| `[path, true]` | Stops observing it. Stopping what is not observed does nothing, and is not an error |
+
+`observe` returns nothing, or `unknown` if nothing is at the path, `denied` for a function, which has no value, or `failed` with the message "too many observations" if the env holds as many observations as it can (see [The limits](#the-limits)). An env defined with `PORTAL_ENV` or `PORTAL_ENV_FROM` cannot be observed: it returns `unknown` to every `observe`. Through the core, `observe` runs `portal_env_observe(env, observer, path, stop)`, with the visitor's connection as the observer.
+
+A visitor that observes `["limits"]` is notified of a change at `["limits", "high"]`, with that path. A visitor that observes `["limits", "high"]` is notified of a change at `["limits"]`, with that path. Neither is notified of a change at `["celsius"]`.
+
+A change is a `set` that succeeds, or a change that your code reports. The visitor that made the `set` is notified like any other. Values are not compared, so setting the current value again is a change. A `set` that fails changes nothing, and nobody is notified.
+
+A visitor that observes must provide the action `changed`. Nothing waits for its reply. If it replies with `unknown`, as a visitor without the action `changed` does, or with `gone`, the observations that the notification was for are removed. Any other reply is ignored. When a visitor's connection ends, in whatever way, the next `portal_env_notify` removes its observations.
+
+To make an env that can be observed, define it with `PORTAL_ENV_OBSERVED(name, rows...)`, which takes the same rows as `PORTAL_ENV`, or with `PORTAL_ENV_OBSERVED_FROM(name, rows)`, which takes an array of rows, as `PORTAL_ENV_FROM` does. Each also defines a table of the env's observations, in RAM. Here is the thermostat of [An env](#an-env), observed, with a `nudge` that reports the change it makes:
+
+```c
+static const portal_env thermostat; // declared here, so that nudge can report a change in it
+
+// Moves the target up by the given number of degrees, and returns the new target.
+static portal_env_value nudge(const portal_env_value *takes) {
+  if (takes[0].number < 0 || takes[0].number > high - target) return portal_env_error(.reason = "the target would leave the limits");
+  target += takes[0].number;
+  portal_env_changed(&thermostat, "target");
+  return portal_env_number(target);
+}
+
+PORTAL_ENV_OBSERVED(thermostat,
+    NUMBER(.key = "celsius", .at = &celsius, .unit = "°C", .description = "the temperature now"),
+    NUMBER(.key = "target", .at = &target, .writable = true, .set = check_target, .unit = "°C"),
+    OBJECT(.key = "limits", ROWS(NUMBER(.key = "low", .at = &low, .unit = "°C"), NUMBER(.key = "high", .at = &high, .unit = "°C"))),
+    FUNCTION(.key = "nudge", .call = nudge, .description = "moves the target up",
+             .input = NUMBER(.unit = "°C", .description = "the degrees to move up by"),
+             .output = NUMBER(.unit = "°C", .description = "the new target")),
+);
+```
+
+A function that reports a change in its own env needs the env declared before the function. `static const portal_env thermostat;` declares it, and `PORTAL_ENV_OBSERVED` defines it later in the same file.
+
+The library records each `set` that succeeds. Your code reports a change that it makes itself, to one of your variables or in a function, with the names of its path:
+
+```c
+celsius = 19;
+portal_env_changed(&thermostat, "celsius");
+portal_env_changed(&thermostat, "limits", "high");
+portal_env_changed_at(&thermostat, NULL, 0); // the env itself, the path []
+```
+
+`portal_env_changed(&env, name, ...)` takes one or more names, and `portal_env_changed_at(&env, names, count)` takes an array of `count` names, or a `count` of 0 for the env itself. Both return false, and record nothing, if no property is at those names or if it is a function. Otherwise they return true, also on an env that cannot be observed, where they record nothing. They only record the change, so you can call them anywhere in your code, also in a `.get`, `.set` or `.call`, but, like the core's functions, never from an interrupt.
+
+The notifications are sent by three lines in your loop:
+
+```c
+while (portal_next(&core, &arrival, &event)) {
+  portal_env_event(&thermostat, &event);
+  handle(&event);
+}
+portal_env_notify(&thermostat, &core);
+portal_flush(&core);
+```
+
+- `portal_env_event(&env, &event)` gets every event of the core. It reads the replies to the notifications, and ignores every other event.
+- `portal_env_notify(&env, &core)` queues a call of `changed` for each change recorded since its last call, and removes the observations of every connection that has ended. Call it once per loop iteration, before `portal_flush`, with the core that exposes the env. If a connection's queue has no space for a notification, the change waits, and the next `portal_env_notify` queues it.
+- `portal_flush(&core)` sends the notifications, as it sends every call.
+
+If your loop is `ether_step` from `../ether`, call `portal_env_event` in the callback that you set with `ether_on_event`, and call `portal_env_notify` and then `portal_flush` after each `ether_step`.
+
+The changes recorded before `portal_env_notify` runs are merged. One change is one call of `changed` per visitor, however many of the visitor's observations it concerns. Two different changes that concern the same observation become one notification of the observed place: a visitor that observes `[]` gets one call, with `[]`, for a change at `["celsius"]` and one at `["target"]`.
 
 ## The limits
 
@@ -251,11 +324,13 @@ Through the core, a result is built in the core's own buffer for its next frame,
 
 On its own, the env has no limit other than `PORTAL_ENV_MAX_INPUTS`: the output space is the caller's writer. One call keeps `PORTAL_ENV_MAX_INPUTS` values on the stack, 20 bytes each on a 32-bit processor.
 
+An env that can be observed holds at most `PORTAL_ENV_MAX_OBSERVED` observations at the same time (default: 4), for all its visitors together. Its table, a `portal_env_observers`, takes 16 bytes of RAM per observation on a 32-bit processor: 64 bytes with the default. A notification carries a path of at most `PORTAL_ENV_PATH_SIZE` bytes of CBOR (default: 64), and a longer path is sent as `[]`, the env itself. `portal_env_notify` keeps a path of that size on the stack. Set both with `-D`, with the same value for every file of the build.
+
 ## Testing
 
 ```sh
-make test   # two programs: the env on its own, built without portals.c, then the env and a visitor through the core;
-            # then three rows that must not compile
+make test   # three programs: the env on its own, built without portals.c, then the env and a visitor through the core,
+            # then an env that two visitors observe; then three rows that must not compile
 ```
 
 Each program prints one line per result and exits with status 1 if a result is wrong. Then `tests/alone.c` is compiled three more times, each time with a row that the compiler must reject, and each rejection prints one line. The tests need a C compiler. The build output goes to `build/`, or to the folder set with `BUILD=`.

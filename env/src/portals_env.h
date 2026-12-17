@@ -4,18 +4,20 @@
 // The env, the standard type of what portals expose: `"env"` on the wire. An env holds named properties: a
 // property is a value, a function, or an object with properties of its own. Each is reached by its path, a list
 // of names leading down from the env, as CBOR: `["limits", "high"]`, and `[]` for the env itself. The type's
-// four actions are four functions here:
+// five actions are five functions here:
 //
-//   portal_env_schema                           the env's schema, as one node: { type, children: [{ key, type, meta }] }
-//   portal_env_get    ["limits", "high"]        the value at the path. For an object, a map of its properties'
-//                                               values by name, recursively. A function has no value
-//   portal_env_set    ["limits", "high"], 28    writes one value
-//   portal_env_call   ["nudge"], 2              runs a function with a payload, or with none, and writes its result
+//   portal_env_schema                            the env's schema, as one node: { type, children: [{ key, type, meta }] }
+//   portal_env_get     ["limits", "high"]        the value at the path. For an object, a map of its properties'
+//                                                values by name, recursively. A function has no value
+//   portal_env_set     ["limits", "high"], 28    writes one value
+//   portal_env_call    ["nudge"], 2              runs a function with a payload, or with none, and writes its result
+//   portal_env_observe ["limits"]                starts or stops an observer's notifications of the changes there
 //
 // Each returns PORTAL_OK or an error: PORTAL_UNKNOWN if nothing is at the path or the path is not a list of
-// strings, PORTAL_DENIED if what is there cannot be read, written or called, PORTAL_FAILED if a value is
-// rejected or a function failed, or the code that a failed function returns. A result goes into the caller's
-// writer, which reports a result that did not fit in the usual way: `length` greater than `capacity`.
+// strings, PORTAL_DENIED if what is there cannot be read, written, called or observed, PORTAL_FAILED if a value
+// is rejected, a function failed or the env holds as many observations as it can, or the code that a failed
+// function returns. A result goes into the caller's writer, which reports a result that did not fit in the usual
+// way: `length` greater than `capacity`.
 //
 // An env is defined in one statement, PORTAL_ENV, as rows made by the macros of their types: NUMBER, STRING,
 // BOOLEAN, FUNCTION and OBJECT, with every attribute of a row as a named field. A value is stored in one of the
@@ -26,9 +28,16 @@
 // A number is an integer, an int32_t: an incoming number outside its range is rejected. A string is a C string
 // when it is sent, and its bytes with their length when it is received. A boolean is true or false.
 //
-// The env needs nothing from the portals core except its types, its reader and its writer: build it with the
-// core's cbor.c. Through the core it is exposed with the type's four actions, portal_env_actions, and the core
-// handles its calls: portal_expose(&core, "thermostat", "a thermostat", portal_env_actions, &thermostat).
+// An env defined with PORTAL_ENV_OBSERVED can also be observed. An observer is a connection: after each change at
+// the place it observes, at a place above it or at one under it, the env calls the observer's action `changed`
+// with the path that changed. A change is a successful portal_env_set, or one that the application reports with
+// portal_env_changed. Such an env keeps one table of its observations in RAM. An env defined with PORTAL_ENV keeps
+// nothing in RAM, and cannot be observed.
+//
+// The env needs nothing from the portals core except its types, its reader and its writer, and the functions that
+// portals.h defines inline: build it with the core's cbor.c. Through the core it is exposed with the type's
+// actions, portal_env_actions, and the core handles its calls:
+// portal_expose(&core, "thermostat", "a thermostat", portal_env_actions, &thermostat).
 #ifndef PORTALS_ENV_H
 #define PORTALS_ENV_H
 
@@ -40,6 +49,12 @@ extern "C" {
 
 #ifndef PORTAL_ENV_MAX_INPUTS
 #define PORTAL_ENV_MAX_INPUTS 8 // the maximum number of rows in an `.input` of type object
+#endif
+#ifndef PORTAL_ENV_MAX_OBSERVED
+#define PORTAL_ENV_MAX_OBSERVED 4 // observations of one env at the same time
+#endif
+#ifndef PORTAL_ENV_PATH_SIZE
+#define PORTAL_ENV_PATH_SIZE 64 // the largest path, in bytes, that a notification carries
 #endif
 
 // ───────────────────────────────── values ────────────────────────────────────
@@ -142,7 +157,8 @@ union portal_env_row {
 };
 
 // The row macros, each with the named fields of its type: PORTAL_ENV_NUMBER(.key = "period", .at = &period).
-// A row is const: the only part of an env in RAM is the application's own variables.
+// A row is const: the only parts of an env in RAM are the application's own variables and, for an env that can
+// be observed, its table of observations.
 #define PORTAL_ENV_NUMBER(...) (&(const portal_env_row){ .number = { .type = PORTAL_ENV_TYPE_NUMBER, __VA_ARGS__ } })
 #define PORTAL_ENV_BOOLEAN(...) (&(const portal_env_row){ .boolean = { .type = PORTAL_ENV_TYPE_BOOLEAN, __VA_ARGS__ } })
 #define PORTAL_ENV_STRING(...) (&(const portal_env_row){ .string = { .type = PORTAL_ENV_TYPE_STRING, __VA_ARGS__ } })
@@ -163,17 +179,39 @@ union portal_env_row {
 #define ROWS PORTAL_ENV_ROWS
 #endif
 
-// An env, as PORTAL_ENV makes it.
+// An observation: a connection that observes a place of the env, identified by the place's row, and the change
+// there that waits for portal_env_notify.
 typedef struct {
-  const portal_env_row *root; // an object with no key: the env's rows
+  uint32_t connection;           // the observer, or 0 if this slot is free
+  uint32_t index;                // the index of its last notification, or 0
+  const portal_env_row *row;     // the place it observes
+  const portal_env_row *changed; // what changed there and is not notified yet, or NULL
+} portal_env_observation;
+
+// The table of observations of an env that can be observed, in RAM.
+typedef struct {
+  portal_env_observation list[PORTAL_ENV_MAX_OBSERVED];
+} portal_env_observers;
+
+// An env, as the four macros below make it.
+typedef struct {
+  const portal_env_row *root;      // an object with no key: the env's rows
+  portal_env_observers *observers; // its table of observations, or NULL if it cannot be observed
 } portal_env;
 
 // Defines `name`, a static const portal_env with these rows. A trailing comma after the last row is allowed.
-#define PORTAL_ENV(name, ...) static const portal_env name = { PORTAL_ENV_OBJECT(PORTAL_ENV_ROWS(__VA_ARGS__)) }
+#define PORTAL_ENV(name, ...) static const portal_env name = { PORTAL_ENV_OBJECT(PORTAL_ENV_ROWS(__VA_ARGS__)), NULL }
 // The same, with the rows in an array that the application defines itself, where a directive such as #if can
 // stand between two rows, as it cannot in PORTAL_ENV: `static const portal_env_row *const rows[] = { row, row };`.
 #define PORTAL_ENV_FROM(name, rows) \
-  static const portal_env name = { PORTAL_ENV_OBJECT(.children = (rows), .count = sizeof(rows) / sizeof *(rows)) }
+  static const portal_env name = { PORTAL_ENV_OBJECT(.children = (rows), .count = sizeof(rows) / sizeof *(rows)), NULL }
+// PORTAL_ENV and PORTAL_ENV_FROM for an env that can be observed: each also defines the env's table of
+// observations, a static portal_env_observers, all zero at the start.
+#define PORTAL_ENV_OBSERVED(name, ...) \
+  static const portal_env name = { PORTAL_ENV_OBJECT(PORTAL_ENV_ROWS(__VA_ARGS__)), &(portal_env_observers){ .list = { { .connection = 0 } } } }
+#define PORTAL_ENV_OBSERVED_FROM(name, rows)                                                                       \
+  static const portal_env name = { PORTAL_ENV_OBJECT(.children = (rows), .count = sizeof(rows) / sizeof *(rows)), \
+                                   &(portal_env_observers){ .list = { { .connection = 0 } } } }
 
 // Returns true if every row of the env can be served: every row of an object has a key, every function has a
 // `.call`, every row with `.writable` has somewhere to put the value, and every string with `.at` has a `.size`.
@@ -186,19 +224,48 @@ bool portal_env_complete(const portal_env *env);
 portal_code portal_env_schema(const portal_env *env, portal_writer *into);
 // Writes the value at `path`. For an object, a map of its properties' values by name, recursively.
 portal_code portal_env_get(const portal_env *env, portal_bytes path, portal_writer *into);
-// Writes one value.
+// Writes one value, and records the change, as portal_env_changed_at does.
 portal_code portal_env_set(const portal_env *env, portal_bytes path, portal_bytes value);
 // Runs a function with `payload`, whose `at` is NULL if there is none, and writes its result, or nothing.
 // If the function failed, this returns its code, and its reason is written as a string.
 portal_code portal_env_call(const portal_env *env, portal_bytes path, portal_bytes payload, portal_writer *into);
+// Starts or stops the observation of the place at `path` by `observer`, a connection of the core that exposes
+// the env. Starting an observation that exists, or stopping one that does not, changes nothing. Returns
+// PORTAL_UNKNOWN if the env cannot be observed or nothing is at the path, PORTAL_DENIED for a function, and
+// PORTAL_FAILED if `observer` is 0 or every slot of the env's table is taken.
+portal_code portal_env_observe(const portal_env *env, uint32_t observer, portal_bytes path, bool stop);
+
+// ───────────────────────────────── changes ───────────────────────────────────
+
+// Records a change at the property that `names` lead to, `count` of them, or at the env itself if `count` is 0,
+// for every observation of a place at it, above it or under it. An observation keeps one change until it is
+// sent: a second, different one makes it a change of the observed place itself. Recording never sends, so it
+// may be done anywhere, also in a `.get`, `.set` or `.call`. Returns false, and records nothing, if no property
+// is there or it is a function. In an env that cannot be observed it records nothing, and returns true.
+bool portal_env_changed_at(const portal_env *env, const char *const *names, size_t count);
+// The same, with one or more names: portal_env_changed(&thermostat, "limits", "high").
+#define portal_env_changed(env, ...) \
+  portal_env_changed_at((env), (const char *const[]){ __VA_ARGS__ }, sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(const char *))
 
 // ───────────────────────────────── through the core ──────────────────────────
 
-// The type `env`, its four actions, and portal_env_complete as its check. The core serves an env exposed with
+// The type `env`, its five actions, and portal_env_complete as its check. The core serves an env exposed with
 // these, and the pointer it is exposed with is its portal_env. Each action runs the function above of the same
-// name: `schema` takes no payload, `get` a path, `set` [path, value], and `call` [path] or [path, payload]. A
-// payload of another form results in unknown.
+// name: `schema` takes no payload, `get` a path, `set` [path, value], `call` [path] or [path, payload], and
+// `observe` [path] or [path, stop], with the caller's connection as the observer. A payload of another form
+// results in unknown, and a full table of observations in failed, with the message "too many observations".
 extern const portal_actions portal_env_actions;
+
+// Queues the changes recorded since its last call on `core`, the core that exposes the env: for each, a call of the
+// observer's action `changed` with the path that changed. One change is one call per connection, however many of
+// the connection's observations it concerns. A change that finds no space in the connection's queue waits for the
+// next call. First it removes the observations of every connection that `core` no longer holds, however that
+// connection ended. The application calls it once per loop iteration, before portal_flush. It keeps a path of
+// PORTAL_ENV_PATH_SIZE bytes on the stack, and a path that does not fit is sent as [].
+void portal_env_notify(const portal_env *env, portals_core *core);
+// Removes the observations that a notification was for, if the reply to it is unknown, as from a visitor that has
+// no action `changed`, or gone. The application passes every event of the core to it. Every other event is ignored.
+void portal_env_event(const portal_env *env, const portal_event *event);
 
 #ifdef __cplusplus
 }

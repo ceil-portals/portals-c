@@ -1,8 +1,8 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// What the two tests share: the envs "lamp" and "freezer", their schemas, and a short notation for values. Each
-// test is a separate program that includes this once.
+// What the tests share: the envs "lamp" and "freezer", their schemas, and a short notation for values. Each test
+// is a separate program that includes this once.
 #define PORTAL_ENV_SHORT_NAMES
 #include "portals_env.h"
 #include <stdio.h>
@@ -43,7 +43,7 @@ static const char schema[] = "{'type': 'object', 'children': [{'key': 'on', 'typ
 
 // ── the freezer: a negative number, a string that is set, a function that takes an object, one that takes nothing ──
 
-static int32_t celsius = -18;
+static int32_t temperature = -18;
 static char label[8] = "peas"; // at most 7 bytes, and the terminating zero
 
 // Sets the temperature and the label together, and returns the temperature.
@@ -51,18 +51,18 @@ static portal_env_value stock(const portal_env_value *takes) {
   if (takes[1].length >= sizeof label) return portal_env_error(.reason = "the label is too long");
   memcpy(label, takes[1].string, takes[1].length);
   label[takes[1].length] = 0;
-  celsius = takes[0].number;
+  temperature = takes[0].number;
   return takes[0];
 }
 // Has no input, so it receives nothing, whatever payload arrived.
 static portal_env_value defrost(const portal_env_value *takes) {
   if (takes) return portal_env_error();
-  celsius = 4;
+  temperature = 4;
   return portal_env_nothing;
 }
 
 PORTAL_ENV(freezer,
-    NUMBER(.key = "celsius", .unit = "°C", .at = &celsius, .writable = true),
+    NUMBER(.key = "celsius", .unit = "°C", .at = &temperature, .writable = true),
     STRING(.key = "label", .at = label, .size = sizeof label, .writable = true),
     FUNCTION(.key = "stock", .description = "sets the temperature and the label", .call = stock,
              .input = OBJECT(ROWS(NUMBER(.key = "celsius", .unit = "°C"), STRING(.key = "label"))), .output = NUMBER(.unit = "°C")),

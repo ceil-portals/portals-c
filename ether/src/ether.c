@@ -18,8 +18,16 @@ void ether_on_event(ether *e, void (*handle)(const portal_event *event, portals_
   e->handle = handle;
 }
 
-void ether_step(ether *e, int32_t wait_ms) {
-  if (!e->poll(e, wait_ms)) portal_tick(e->core);
+// The next tick is due `wait_ms` after this one, however late this one is: the time in which the application did not
+// step must not count as a silence of its visitors, whose frames may still wait in the medium. What a tick marks is
+// sent before the poll, which may wait.
+void ether_step(ether *e, uint32_t now_ms, int32_t wait_ms) {
+  if (now_ms - e->ticked_ms >= (uint32_t)wait_ms) {
+    e->ticked_ms = now_ms;
+    portal_tick(e->core);
+  }
+  portal_flush(e->core);
+  (void)e->poll(e, (int32_t)((uint32_t)wait_ms - (now_ms - e->ticked_ms)));
   portal_flush(e->core);
 }
 
@@ -40,6 +48,7 @@ void ether_unlisten(portal_bytes id, uint32_t link, portals_core *core) {
 
 void ether_receive(ether *e, uint32_t link, uint32_t who, const uint8_t *frame, size_t length) {
   portal_arrival arrival = portal_arrive(link, who, frame, length);
+  arrival.piece.only_responds = e->only_responds;
   for (portal_event event; portal_next(e->core, &arrival, &event);)
     if (e->handle) e->handle(&event, e->core);
 }

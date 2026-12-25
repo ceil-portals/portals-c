@@ -33,13 +33,13 @@ A frame takes at most 128 packets. A frame that fits one packet travels as `0x80
 
 ## Lost frames
 
-Nothing here asks for a lost frame again. The portals core resends what was not acknowledged, so each side's loop tells the core whenever a second has passed in which nothing arrived (`portal_tick` in the C library).
+Nothing here asks for a lost frame again. The portals core resends what was not acknowledged each time its loop ticks it (`portal_tick` in the C library). Each side must tick its core at a regular interval, such as every second, also while packets arrive.
 
 ## Connections
 
 - One Bluetooth connection is one link of the core. Several portals connections can share it.
 - When the Bluetooth connection ends, every portals connection on it ends with `gone`.
-- `who` is 0: this version does not report the sender's identity.
+- A packet does not carry `who`, the sender's identity: the receiver's Bluetooth stack reports it for each packet, or 0 if the stack identified nobody. A frame whose packets do not all have the same `who` is dropped.
 
 ## Finding the device
 

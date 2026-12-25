@@ -4,11 +4,12 @@
 // Tests the core against the paradigm's test cases, from the file named by its single argument: the paradigm's
 // examples.txt. Each line of the file ends with a single line feed and holds at most 8,191 bytes, and lines that
 // start with # and empty lines are skipped. The first remaining line is `frames 1`: the version of the frames,
-// which must be the core's, PORTALS_FRAMES. Each line after it is one test case, `valid <hex> <name>` or
-// `drop <hex> <name>`.
+// which must be the core's, PORTALS_FRAMES. Each line after it is one test case, `valid <hex> <name>`,
+// `other <hex> <name>` or `drop <hex> <name>`.
 //
 // A valid case is a frame of version 1. Read the way an arrived frame is read, one piece at a time by the library's
 // packager, and written back one piece at a time the way the core writes a frame, it produces the same bytes.
+// An `other` case is a frame of another version: the packager produces a single piece for it, with its two ids.
 // A drop case is bytes that are not a frame: the packager produces no piece for them, and when they are passed to a
 // core as an arrived frame, they produce no event, and the core sends nothing, immediately or at its next flush.
 //
@@ -39,13 +40,14 @@ static uint32_t random32(void) { // never called: this core begins no connection
   return 4;
 }
 
-// It exposes nothing and accepts nobody: it responds with the ended frame and gone to a connection frame that
-// reaches it, as to any frame of a connection it does not know. The valid cases use only its packager.
+// It exposes "sensor", to which most of the cases are addressed, and accepts nobody: it responds with the ended frame
+// to every connection frame that reaches it, and to a frame of another version for "sensor". The other two kinds of
+// case use only its packager.
 static const portal_api api = { .etherSend = count, .etherListen = portal_unshared, .etherUnlisten = portal_unshared,
                                 .random = random32, PORTAL_CBOR, PORTAL_OPERATIONS };
 static portals_core core = { .api = &api };
 
-// ── the two kinds of case ────────────────────────────────────────────────────
+// ── the three kinds of case ──────────────────────────────────────────────────
 
 // Reads a frame the way an arrived frame is read, and writes it back the way the core writes one: the head, then
 // each entry packed bare and wrapped as it joins the frame, then the foot. Returns true if every piece was read in
@@ -77,11 +79,25 @@ static bool written_again(portal_bytes frame, uint8_t *room, uint8_t *entry) {
          !memcmp(written.at, frame.at, frame.length);
 }
 
+// Returns true if the packager reads a frame as one of another version, with the ids that are its second and third
+// items, and reads nothing after them.
+static bool of_another_version(portal_bytes frame) {
+  portal_reader r = portal_reader_of(frame);
+  portal_read(&r, PORTAL_LIST), portal_read(&r, PORTAL_UINT);
+  portal_bytes from = portal_read_bytes(&r, PORTAL_TEXT), to = portal_read_bytes(&r, PORTAL_TEXT);
+  portal_arrival arrival = portal_arrive(1, 0, frame.at, frame.length);
+  const portal_piece *piece = &arrival.piece;
+  return core.api->unpack(&arrival.frame, &arrival.piece, &core) && piece->kind == PORTAL_PIECE_OTHER_VERSION && !piece->whole &&
+         from.length && piece->from.at == from.at && piece->from.length == from.length && to.length && piece->to.at == to.at &&
+         piece->to.length == to.length && !core.api->unpack(&arrival.frame, &arrival.piece, &core);
+}
+
 // Passes bytes to a fresh core as a frame that arrived on a link of its own. Returns true if the packager produces no
 // piece for them, as for anything that is not a frame, they produce no event, and the core sends nothing.
 static bool dropped(portal_bytes bytes) {
   memset(&core, 0, sizeof core);
   core.api = &api;
+  portal_expose(&core, "sensor", "a sensor", PORTAL_NO_ACTIONS, NULL);
   sent = 0;
   int events = 0;
   portal_arrival arrival = portal_arrive(1, 0, bytes.at, bytes.length), head = arrival;
@@ -103,10 +119,10 @@ static void take(const char *text, size_t size, size_t number) {
   size_t kind = 0, hex, end;
   while (kind < size && text[kind] != ' ') kind++;
   for (hex = end = kind + 1; end < size && text[end] != ' ';) end++;
-  bool valid = kind == 5 && !memcmp(text, "valid", 5), drop = kind == 4 && !memcmp(text, "drop", 4);
-  bool formed = (valid || drop) && end > hex && (end - hex) % 2 == 0 && end + 1 < size;
+  bool valid = kind == 5 && !memcmp(text, "valid", 5), other = kind == 5 && !memcmp(text, "other", 5), drop = kind == 4 && !memcmp(text, "drop", 4);
+  bool formed = (valid || other || drop) && end > hex && (end - hex) % 2 == 0 && end + 1 < size;
   size_t length = formed ? (end - hex) / 2 : 0;
-  uint8_t *bytes = malloc(3 * length + 1); // the bytes, then space to write them back and for an entry
+  uint8_t *bytes = malloc(3 * length + 1); // the bytes, then room to write them back and for an entry
   for (size_t i = 0; formed && bytes && i < length; i++) {
     int high = nibble(text[hex + 2 * i]), low = nibble(text[hex + 2 * i + 1]);
     formed = high >= 0 && low >= 0;
@@ -114,11 +130,11 @@ static void take(const char *text, size_t size, size_t number) {
   }
   if (!formed || !bytes) {
     checks++, failed++;
-    printf("  FAIL  line %zu is not `valid <hex> <name>` or `drop <hex> <name>`, with the hex in lower case\n", number);
+    printf("  FAIL  line %zu is not `valid <hex> <name>`, `other <hex> <name>` or `drop <hex> <name>`, with the hex in lower case\n", number);
   } else {
     portal_bytes frame = { bytes, length };
-    check(valid ? written_again(frame, bytes + length, bytes + 2 * length) : dropped(frame), valid ? "valid" : "drop",
-          text + end + 1, size - end - 1);
+    check(valid ? written_again(frame, bytes + length, bytes + 2 * length) : other ? of_another_version(frame) : dropped(frame),
+          valid ? "valid" : other ? "other" : "drop", text + end + 1, size - end - 1);
   }
   free(bytes);
 }

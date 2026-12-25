@@ -1,8 +1,8 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tests the env through the portals core: the lamp and the freezer of try.h, each exposed with
-// portal_env_actions, both on one core, and a visitor with its own core, connected in memory in this program.
+// Tests spaces through the portals core: the lamp and the freezer of try.h, each exposed with
+// portal_space_actions, both on one core, and a visitor with its own core, connected in memory in this program.
 // Each exchange prints one line: the visitor's request, the result, and whether that is what the type specifies.
 // It exits with 1 if any result is not.
 #include "try.h"
@@ -91,7 +91,7 @@ typedef struct {
   const char *answer;           // the expected payload in the short notation, or for an error the message, or NULL for none
 } exchange;
 
-static const char about[] = "{'id': 'lamp', 'description': 'a lamp', 'type': 'env', 'actions': {}}";
+static const char about[] = "{'id': 'lamp', 'description': 'a lamp', 'type': 'space', 'actions': {}}";
 static const char misfit[] = "the payload does not match the expected type"; // the library's reply to a payload of another shape
 
 static const exchange exchanges[] = {
@@ -107,8 +107,8 @@ static const exchange exchanges[] = {
   { "get", "[]", PORTAL_OK, "{'on': false, 'model': 'A19', 'color': {'hue': 200}}" },
   { "call", "[['color', 'spin'], 90]", PORTAL_OK, "290" },
   { "call", "[['color', 'spin']]", PORTAL_FAILED, misfit },
-  { "call", "[['color', 'spin'], -90]", PORTAL_FAILED, "it takes a whole number of degrees" }, // the lamp's own error
-  // what is not there, or cannot be done there
+  { "call", "[['color', 'spin'], -90]", PORTAL_FAILED, "the degrees must not be negative" }, // the lamp's own error
+  // a path with no property, or an operation that the property does not support
   { "get", "['nothing']", PORTAL_UNKNOWN, NULL },
   { "get", "['colo']", PORTAL_UNKNOWN, NULL }, // a name is compared in full
   { "get", "['model', 'size']", PORTAL_UNKNOWN, NULL },
@@ -122,7 +122,7 @@ static const exchange exchanges[] = {
   { "set", "[['on'], 1]", PORTAL_FAILED, NULL },
   { "call", "[['nothing']]", PORTAL_UNKNOWN, NULL },
   { "call", "[['color', 'hue'], 1]", PORTAL_DENIED, NULL },
-  { "observe", "[['on']]", PORTAL_UNKNOWN, NULL }, // the lamp, defined with PORTAL_ENV, cannot be observed
+  { "observe", "[['on']]", PORTAL_UNKNOWN, NULL }, // the lamp, defined with PORTAL_SPACE, cannot be observed
   // payloads of another form
   { "get", NULL, PORTAL_UNKNOWN, NULL },
   { "get", "'model'", PORTAL_UNKNOWN, NULL },
@@ -140,7 +140,7 @@ static const exchange exchanges[] = {
 };
 
 // The core's description of the freezer, as a map written out by hand.
-static const char freezer_about[] = "{'id': 'freezer', 'description': 'a freezer', 'type': 'env', 'actions': {}}";
+static const char freezer_about[] = "{'id': 'freezer', 'description': 'a freezer', 'type': 'space', 'actions': {}}";
 
 static const exchange freezing[] = {
   { "@describe", NULL, PORTAL_OK, freezer_about },
@@ -156,22 +156,35 @@ static const exchange freezing[] = {
   { "blink", NULL, PORTAL_UNKNOWN, NULL }, // not an action of the freezer
 };
 
-// Envs that are not exposed: a row with no key, a function with no `.call` below an object, a row with
-// `.writable` and nowhere for the value to go, and a string with `.at` and no `.size`.
-PORTAL_ENV(keyless, NUMBER(.value = 30), BOOLEAN(.key = "on"));
-PORTAL_ENV(uncalled, OBJECT(.key = "lights", ROWS(FUNCTION(.key = "blink"))));
-PORTAL_ENV(nowhere, NUMBER(.key = "count", .writable = true));
-PORTAL_ENV(unsized, STRING(.key = "label", .at = label));
+// Spaces that are not exposed: a property with no key, a function with no `.call` below an object, a property with
+// `.writable` and nowhere to store the value, a string with `.at` and no `.size`, and functions whose input no
+// payload can fill: with one property more than PORTAL_SPACE_MAX_INPUTS, with an object or a function among its
+// properties, and with a function as the input.
+PORTAL_SPACE(keyless, NUMBER(.value = 30), BOOLEAN(.key = "on"));
+PORTAL_SPACE(uncalled, OBJECT(.key = "lights", PROPERTIES(FUNCTION(.key = "blink"))));
+PORTAL_SPACE(nowhere, NUMBER(.key = "count", .writable = true));
+PORTAL_SPACE(unsized, STRING(.key = "label", .at = label));
+static const portal_space_property *const nine_properties[] = { NUMBER(.key = "1"), NUMBER(.key = "2"), NUMBER(.key = "3"),
+                                                                NUMBER(.key = "4"), NUMBER(.key = "5"), NUMBER(.key = "6"),
+                                                                NUMBER(.key = "7"), NUMBER(.key = "8"), NUMBER(.key = "9") };
+PORTAL_SPACE(crowded, FUNCTION(.key = "add", .call = spin, .input = OBJECT(.children = nine_properties, .count = PORTAL_SPACE_MAX_INPUTS + 1)));
+PORTAL_SPACE(nested, FUNCTION(.key = "add", .call = spin, .input = OBJECT(PROPERTIES(OBJECT(.key = "limits", PROPERTIES(NUMBER(.key = "low")))))));
+PORTAL_SPACE(callback, FUNCTION(.key = "add", .call = spin, .input = OBJECT(PROPERTIES(FUNCTION(.key = "done", .call = spin)))));
+PORTAL_SPACE(function, FUNCTION(.key = "add", .call = spin, .input = FUNCTION(.call = spin)));
 
 static const struct {
-  const portal_env *env;
+  const portal_space *space;
   const char *id, *what;
-} refused[] = { { &keyless, "keyless", "a row with no key" },
+} refused[] = { { &keyless, "keyless", "a property with no key" },
                 { &uncalled, "uncalled", "a function with no .call, below an object" },
-                { &nowhere, "nowhere", "a row that says .writable, with nowhere for the value to go" },
-                { &unsized, "unsized", "a text with .at and no .size" } };
+                { &nowhere, "nowhere", "a property with .writable, and nowhere to store the value" },
+                { &unsized, "unsized", "a string with .at and no .size" },
+                { &crowded, "crowded", "a function with one input more than PORTAL_SPACE_MAX_INPUTS" },
+                { &nested, "nested", "a function with an object among its inputs" },
+                { &callback, "callback", "a function with a function among its inputs" },
+                { &function, "function", "a function whose input is a function" } };
 
-static int asked, wrong; // the lines that ran, and those that do not match the type
+static int asked, wrong; // the results, and those that are not as the type specifies
 
 // Makes the exchange's call on `connection`, and prints one line.
 static void call_on(uint32_t connection, const exchange *x) {
@@ -199,25 +212,26 @@ static void call_on(uint32_t connection, const exchange *x) {
 
 int main(void) {
   if (!portal_complete(&lamp_api) || !portal_complete(&visitor_api)) return 3;
-  // While every slot in the core is free, the envs that cannot be served are not exposed.
+  // While every slot in the core is free, the spaces that cannot be served are not exposed.
   for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
-    bool exposed = portal_expose(&host, refused[i].id, "refused", portal_env_actions, refused[i].env);
+    bool exposed = portal_expose(&host, refused[i].id, "refused", portal_space_actions, refused[i].space);
+    portal_unexpose(&host, refused[i].id);
     asked++;
     wrong += exposed;
     printf("  %s  portal_expose \"%s\", %s  ->  %s\n", exposed ? "FAIL" : "ok  ", refused[i].id, refused[i].what,
            exposed ? "true" : "false");
   }
-  portal_expose(&host, "lamp", "a lamp", portal_env_actions, &lamp);
-  portal_expose(&host, "freezer", "a freezer", portal_env_actions, &freezer);
-  uint32_t lamp_visit = portal_enter(&visitor, "lamp", 1), freezer_visit = portal_enter(&visitor, "freezer", 1);
+  portal_expose(&host, "lamp", "a lamp", portal_space_actions, &lamp);
+  portal_expose(&host, "freezer", "a freezer", portal_space_actions, &freezer);
+  uint32_t lamp_visit = portal_open(&visitor, "lamp", 1), freezer_visit = portal_open(&visitor, "freezer", 1);
   for (size_t i = 0; i < sizeof exchanges / sizeof *exchanges; i++) call_on(lamp_visit, &exchanges[i]);
   for (size_t i = 0; i < sizeof freezing / sizeof *freezing; i++) call_on(freezer_visit, &freezing[i]);
   // A name exposed with no actions, in the freezer's slot once the freezer is unexposed, is not served as the freezer.
   portal_unexpose(&host, "freezer");
   portal_expose(&host, "plain", "a plain one", PORTAL_NO_ACTIONS, NULL);
-  printf("  the freezer taken back, and \"plain\" exposed in its place:\n");
-  call_on(portal_enter(&visitor, "plain", 1), &(const exchange){ "schema", NULL, PORTAL_UNKNOWN, NULL });
-  if (wrong) printf("%d of the %d answers are NOT as the type says\n", wrong, asked);
-  else printf("all %d answers are as the type says\n", asked);
+  printf("  the freezer unexposed, and \"plain\" exposed in its slot:\n");
+  call_on(portal_open(&visitor, "plain", 1), &(const exchange){ "schema", NULL, PORTAL_UNKNOWN, NULL });
+  if (wrong) printf("%d of the %d results are NOT as the type specifies\n", wrong, asked);
+  else printf("all %d results are as the type specifies\n", asked);
   return wrong ? 1 : 0;
 }

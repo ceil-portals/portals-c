@@ -1,35 +1,36 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// Tests the env on its own: the four functions of portals_env.h called on the lamp and the freezer of try.h and on
-// the envs below, whose values are stored in this program's own variables, in a program that has nothing of the
-// portals core except its reader and writer. Each call prints one line: the request, the result, and whether that
-// is what the type specifies. It exits with 1 if any result is not.
+// Tests spaces on their own: the four functions of portals_space.h called on the lamp and the freezer of try.h and
+// on the spaces below, whose values are stored in this program's own variables, in a program that has nothing of
+// the portals core except its reader and writer. Each call prints one line: the request, the result, and whether
+// that is what the type specifies. It exits with 1 if any result is not.
 #include "try.h"
 
-static int sets; // how many times a `.set` of the envs below ran
+static int sets; // how many times a `.set` of the spaces below ran
 
-// ── a function whose `.input` declares more than the schema carries ──────────
-// Its key and the `.writable` and `.set` of its row are not read, and as an object it lists its rows by their keys.
-PORTAL_ENV(palette,
+// ── a function whose `.input` declares more than the schema contains ─────────
+// The key of the input, and the `.writable` and `.set` of its property, are not read. As an object, the input lists its
+// properties by their keys.
+PORTAL_SPACE(palette,
     FUNCTION(.key = "mix", .call = spin,
-             .input = OBJECT(.key = "unread", ROWS(NUMBER(.key = "red", .unit = "%", .writable = true, .set = check_hue)))));
+             .input = OBJECT(.key = "unread", PROPERTIES(NUMBER(.key = "red", .unit = "%", .writable = true, .set = check_hue)))));
 
 // ── a light: a boolean written to its variable after its `.set`, and a string returned unchanged ──
 
-static bool pin; // the LED's pin, as set_led leaves it
-static bool led; // the value of the row "led"
+static bool pin; // the LED's pin, which set_led sets
+static bool led; // the value of the property "led"
 
 static bool set_led(bool on) {
   sets++;
   pin = on;
   return true;
 }
-static portal_env_value echo(const portal_env_value *takes) { return takes[0]; }
+static portal_space_value echo(const portal_space_value *inputs) { return inputs[0]; }
 
-PORTAL_ENV(light,
+PORTAL_SPACE(light,
     BOOLEAN(.key = "led", .at = &led, .writable = true, .set = set_led, .description = "the built-in LED: true is on"),
-    FUNCTION(.key = "echo", .call = echo, .description = "gives back the text it takes",
+    FUNCTION(.key = "echo", .call = echo, .description = "returns the text unchanged",
              .input = STRING(.description = "any text"), .output = STRING(.description = "any text")),
 );
 
@@ -40,11 +41,11 @@ static int32_t period = 500, high = 30;
 
 static int32_t get_uptime(void) { return ++uptime; }
 
-PORTAL_ENV(blinker,
+PORTAL_SPACE(blinker,
     STRING(.key = "firmware", .value = "1.0.2"),                             // a fixed string: no callback at all
-    NUMBER(.key = "period", .at = &period, .writable = true, .unit = "ms"),  // in its variable, and the app may set it
+    NUMBER(.key = "period", .at = &period, .writable = true, .unit = "ms"),  // in its variable, and the visitor may set it
     NUMBER(.key = "uptime", .get = get_uptime, .unit = "s"),                 // only the device knows it: read each time
-    OBJECT(.key = "limits", ROWS(NUMBER(.key = "low", .value = 5), NUMBER(.key = "high", .at = &high))),
+    OBJECT(.key = "limits", PROPERTIES(NUMBER(.key = "low", .value = 5), NUMBER(.key = "high", .at = &high))),
 );
 
 // ── what can be set: the three defaults, and each case of the rule ──────────
@@ -75,47 +76,47 @@ static bool hush(bool on) {
   return on;
 }
 
-PORTAL_ENV(rules,
+PORTAL_SPACE(rules,
     NUMBER(.key = "count", .at = &count), BOOLEAN(.key = "lit", .at = &lit),     // 0 and false, as their variables start
     STRING(.key = "note"),                                                        // with no `.value`
     NUMBER(.key = "kept", .at = &kept, .writable = true, .set = positive),        // written to its variable, after its `.set`
-    NUMBER(.key = "asked", .writable = true, .get = get_level, .set = set_level), // it goes to its `.set`
-    NUMBER(.key = "shown", .writable = true, .get = get_level),                   // nowhere for it to go
+    NUMBER(.key = "asked", .writable = true, .get = get_level, .set = set_level), // passed to its `.set`
+    NUMBER(.key = "shown", .writable = true, .get = get_level),                   // nowhere to store it
     STRING(.key = "fixed", .value = "x", .writable = true),                       // a string with no `.set`
-    STRING(.key = "sent", .value = "y", .writable = true, .set = send),           // it goes to its `.set`
+    STRING(.key = "sent", .value = "y", .writable = true, .set = send),           // passed to its `.set`
     BOOLEAN(.key = "quiet", .set = hush),                                         // not writable
 );
 
 // ── what a function returns: each value macro, and the errors ───────────────
 
-static portal_env_value minus_seven(const portal_env_value *takes) {
-  (void)takes;
-  return portal_env_number(-7);
+static portal_space_value minus_seven(const portal_space_value *inputs) {
+  (void)inputs;
+  return portal_space_number(-7);
 }
-static portal_env_value done(const portal_env_value *takes) {
-  (void)takes;
-  return portal_env_text("done");
+static portal_space_value done(const portal_space_value *inputs) {
+  (void)inputs;
+  return portal_space_text("done");
 }
-static portal_env_value yes(const portal_env_value *takes) {
-  (void)takes;
-  return portal_env_boolean(true);
+static portal_space_value yes(const portal_space_value *inputs) {
+  (void)inputs;
+  return portal_space_boolean(true);
 }
-static portal_env_value nothing(const portal_env_value *takes) {
-  (void)takes;
-  return portal_env_nothing;
+static portal_space_value nothing(const portal_space_value *inputs) {
+  (void)inputs;
+  return portal_space_none;
 }
 // Fails in the way its number selects: with a reason, with a code and a reason, with the last code it may return,
 // with no message, and with PORTAL_OK and 6, codes it may not return.
-static portal_env_value fail(const portal_env_value *takes) {
-  if (takes->number == 0) return portal_env_error(.reason = "the motor is busy");
-  if (takes->number == 1) return portal_env_error(.code = PORTAL_DENIED, .reason = "locked by the owner");
-  if (takes->number == 2) return portal_env_error(.code = PORTAL_TIMEOUT);
-  if (takes->number == 3) return portal_env_error();
-  if (takes->number == 4) return portal_env_error(.code = PORTAL_OK, .reason = "all is well");
-  return portal_env_error(.code = 6, .reason = "past the last code");
+static portal_space_value fail(const portal_space_value *inputs) {
+  if (inputs->number == 0) return portal_space_error(.reason = "the motor is busy");
+  if (inputs->number == 1) return portal_space_error(.code = PORTAL_DENIED, .reason = "locked by the owner");
+  if (inputs->number == 2) return portal_space_error(.code = PORTAL_TIMEOUT);
+  if (inputs->number == 3) return portal_space_error();
+  if (inputs->number == 4) return portal_space_error(.code = PORTAL_OK, .reason = "all is well");
+  return portal_space_error(.code = 6, .reason = "past the last code");
 }
 
-PORTAL_ENV(makers,
+PORTAL_SPACE(makers,
     FUNCTION(.key = "number", .call = minus_seven, .output = NUMBER()),
     FUNCTION(.key = "text", .call = done, .output = STRING()),
     FUNCTION(.key = "boolean", .call = yes, .output = BOOLEAN()),
@@ -124,22 +125,34 @@ PORTAL_ENV(makers,
     FUNCTION(.key = "fail", .call = fail, .input = NUMBER(), .output = NUMBER()),
 );
 
-// ── units: a number states its unit of measurement, and a string the kind of string it holds ──
+// ── inputs: as many values as a function accepts, and one more ──────────────
 
-PORTAL_ENV(paint,
+// Returns the last of the values that a function accepts.
+static portal_space_value last(const portal_space_value *inputs) { return inputs[PORTAL_SPACE_MAX_INPUTS - 1]; }
+
+static const portal_space_property *const digits[] = {
+    NUMBER(.key = "1"), NUMBER(.key = "2"), NUMBER(.key = "3"), NUMBER(.key = "4"), NUMBER(.key = "5"),
+    NUMBER(.key = "6"), NUMBER(.key = "7"), NUMBER(.key = "8"), NUMBER(.key = "9"),
+};
+PORTAL_SPACE(eight, FUNCTION(.key = "last", .call = last, .input = OBJECT(.children = digits, .count = 8), .output = NUMBER()));
+PORTAL_SPACE(nine, FUNCTION(.key = "last", .call = last, .input = OBJECT(.children = digits, .count = 9), .output = NUMBER()));
+
+// ── units: the unit of measurement of a number, and the kind of a string ──────
+
+PORTAL_SPACE(paint,
     NUMBER(.key = "width", .value = 3, .unit = "mm"),
     STRING(.key = "color", .value = "#ff8000", .unit = "color"),
 );
 
-// Rows that must not compile. `make test` builds this file with -DREFUSE=1, 2 and 3, and the compiler must stop at
-// the field each one names: a function has no `.writable`, a number has no `.call`, and a number's `.set` takes an
-// int32_t.
+// Properties that must not compile. `make test` builds this file with -DREFUSE=1, 2 and 3, and the compiler must stop
+// at the field each one names: a function has no `.writable`, a number has no `.call`, and the parameter of a number's
+// `.set` is an int32_t.
 #if REFUSE == 1
-PORTAL_ENV(refused, FUNCTION(.key = "f", .call = nothing, .writable = true));
+PORTAL_SPACE(refused, FUNCTION(.key = "f", .call = nothing, .writable = true));
 #elif REFUSE == 2
-PORTAL_ENV(refused, NUMBER(.key = "n", .call = nothing));
+PORTAL_SPACE(refused, NUMBER(.key = "n", .call = nothing));
 #elif REFUSE == 3
-PORTAL_ENV(refused, NUMBER(.key = "n", .writable = true, .set = set_led));
+PORTAL_SPACE(refused, NUMBER(.key = "n", .writable = true, .set = set_led));
 #endif
 
 // ── the test cases ───────────────────────────────────────────────────────────
@@ -164,8 +177,8 @@ static const check checks[] = {
   { "call", "['color', 'spin']", "90", PORTAL_OK, "290" },
   { "call", "['color', 'spin']", NULL, PORTAL_FAILED, misfit },
   { "call", "['color', 'spin']", "'90'", PORTAL_FAILED, misfit },
-  { "call", "['color', 'spin']", "-90", PORTAL_FAILED, "'it takes a whole number of degrees'" }, // the lamp's own error
-  // what is not there, or cannot be done there
+  { "call", "['color', 'spin']", "-90", PORTAL_FAILED, "'the degrees must not be negative'" }, // the lamp's own error
+  // a path with no property, or an operation that the property does not support
   { "get", "['nothing']", NULL, PORTAL_UNKNOWN, NULL },
   { "get", "['colo']", NULL, PORTAL_UNKNOWN, NULL }, // a name is compared in full
   { "get", "['model', 'size']", NULL, PORTAL_UNKNOWN, NULL },
@@ -208,7 +221,7 @@ static const check freezing[] = {
   { "get", "['label']", NULL, PORTAL_OK, "'ice'" },
   { "set", "['label']", "'too long'", PORTAL_FAILED, NULL }, // 8 bytes do not fit in 8 chars with the terminating zero
   { "set", "['label']", "1", PORTAL_FAILED, NULL },
-  // a function that takes an object: its two values arrive in the order of its rows
+  // a function whose input is an object: its two values arrive in the order of the properties
   { "call", "['stock']", "{'celsius': -20, 'label': 'fish'}", PORTAL_OK, "-20" },
   { "get", "[]", NULL, PORTAL_OK, "{'celsius': -20, 'label': 'fish'}" },
   { "call", "['stock']", "{'label': 'cod', 'celsius': -21}", PORTAL_OK, "-21" },
@@ -224,7 +237,7 @@ static const check freezing[] = {
   { "call", "['stock']", "[1, 'x']", PORTAL_FAILED, misfit },
   { "call", "['stock']", NULL, PORTAL_FAILED, misfit },
   { "get", "[]", NULL, PORTAL_OK, "{'celsius': -21, 'label': 'cod'}" },
-  // a function that takes nothing, called with a payload
+  // a function with no input, called with a payload
   { "call", "['defrost']", "5", PORTAL_OK, NULL },
   { "get", "['celsius']", NULL, PORTAL_OK, "4" },
 };
@@ -232,7 +245,7 @@ static const check freezing[] = {
 static const check unlit[] = {
   { "schema", NULL, NULL, PORTAL_OK,
     "{'type': 'object', 'children': [{'key': 'led', 'type': 'boolean', 'meta': {'description': 'the built-in LED: true is on', "
-    "'writable': true}}, {'key': 'echo', 'type': 'function', 'meta': {'description': 'gives back the text it takes', 'input': "
+    "'writable': true}}, {'key': 'echo', 'type': 'function', 'meta': {'description': 'returns the text unchanged', 'input': "
     "{'type': 'string', 'meta': {'description': 'any text'}}, 'output': {'type': 'string', 'meta': {'description': 'any text'}}}}]}" },
   { "get", "[]", NULL, PORTAL_OK, "{'led': false}" },
 };
@@ -281,11 +294,11 @@ static const check setting[] = {
   { "get", "['kept']", NULL, PORTAL_OK, "5" },
   { "set", "['kept']", "0", PORTAL_FAILED, NULL }, // rejected by its `.set`
   { "get", "['kept']", NULL, PORTAL_OK, "5" },     // and the variable is unchanged
-  { "set", "['asked']", "9", PORTAL_OK, NULL },    // to its `.set`
+  { "set", "['asked']", "9", PORTAL_OK, NULL },    // passed to its `.set`
   { "get", "['shown']", NULL, PORTAL_OK, "9" },
   { "set", "['shown']", "1", PORTAL_DENIED, NULL },
   { "set", "['fixed']", "'z'", PORTAL_DENIED, NULL },
-  { "set", "['sent']", "'z'", PORTAL_OK, NULL },     // to its `.set`
+  { "set", "['sent']", "'z'", PORTAL_OK, NULL },     // passed to its `.set`
   { "get", "['sent']", NULL, PORTAL_OK, "'y'" },     // and with no `.at`, its `.value` is unchanged
   { "set", "['sent']", "''", PORTAL_FAILED, NULL },  // rejected by its `.set`
   { "set", "['quiet']", "true", PORTAL_DENIED, NULL },
@@ -308,17 +321,17 @@ static const check making[] = {
 
 static int asked, wrong; // the tests that ran, and those with a different result
 
-// Runs the test case's request on `env`, with a writer of `room` bytes, and prints one line. A `room` of 0 means
-// enough space. Any other `room` is fewer bytes than the result, which should then not fit.
-static void run(const check *x, const portal_env *env, size_t room) {
+// Runs the test case's request on `space`, with a writer of `room` bytes, and prints one line. A `room` of 0 is
+// enough bytes for any result. Any other `room` is fewer bytes than the result, which should then not fit.
+static void run(const check *x, const portal_space *space, size_t room) {
   uint8_t forms[2][32], expected[512], bytes[room ? room : 512];
   portal_bytes path = made(x->path, PORTAL_WRITER(forms[0])), given = made(x->given, PORTAL_WRITER(forms[1]));
   portal_bytes right = made(x->answer, PORTAL_WRITER(expected));
   portal_writer w = PORTAL_WRITER(bytes);
-  portal_code code = !strcmp(x->action, "schema") ? portal_env_schema(env, &w)
-                     : !strcmp(x->action, "get")  ? portal_env_get(env, path, &w)
-                     : !strcmp(x->action, "set")  ? portal_env_set(env, path, given)
-                                                  : portal_env_call(env, path, given, &w);
+  portal_code code = !strcmp(x->action, "schema") ? portal_space_schema(space, &w)
+                     : !strcmp(x->action, "get")  ? portal_space_get(space, path, &w)
+                     : !strcmp(x->action, "set")  ? portal_space_set(space, path, given)
+                                                  : portal_space_call(space, path, given, &w);
   portal_bytes answer = portal_written(&w);
   bool fits = answer.at != NULL;
   bool fine = code == x->code && w.length == right.length && fits == !room && (!fits || !right.length || !memcmp(answer.at, right.at, right.length));
@@ -334,7 +347,7 @@ static void run(const check *x, const portal_env *env, size_t room) {
   printf("\n");
 }
 
-// Records a test of this program's own side, and prints its line.
+// Records a result that this program checks itself, and prints its line.
 static void sure(bool fine, const char *what) {
   asked++;
   wrong += !fine;
@@ -342,7 +355,7 @@ static void sure(bool fine, const char *what) {
 }
 
 int main(void) {
-  // Not booleans, though each holds 21 or 20, the numbers of true and false: true in two bytes, which CBOR does not
+  // Not booleans, though each contains 21 or 20, the numbers of true and false: true in two bytes, which CBOR does not
   // allow, and three floats. A boolean is the single byte f5 or f4.
   static const struct {
     size_t size;
@@ -355,13 +368,14 @@ int main(void) {
     const uint8_t *at;
     size_t size;
     const char *what;
-  } texts[] = { { longest, sizeof longest, "a text of 300 bytes" }, { one, sizeof one, "a text of one byte" }, { no_text, sizeof no_text, "the empty text" } };
+  } texts[] = { { longest, sizeof longest, "a string of 300 bytes" }, { one, sizeof one, "a string of one byte" },
+                { no_text, sizeof no_text, "the empty string" } };
   for (size_t i = 3; i < sizeof longest; i++) longest[i] = (uint8_t)('a' + i % 26);
 
   for (size_t i = 0; i < sizeof checks / sizeof *checks; i++) run(&checks[i], &lamp, 0);
   for (size_t i = 0; i < sizeof longer / sizeof *longer; i++) {
     uint8_t form[16];
-    portal_code code = portal_env_set(&lamp, made("['on']", PORTAL_WRITER(form)), (portal_bytes){ longer[i].bytes, longer[i].size });
+    portal_code code = portal_space_set(&lamp, made("['on']", PORTAL_WRITER(form)), (portal_bytes){ longer[i].bytes, longer[i].size });
     asked++;
     wrong += code != PORTAL_FAILED;
     printf("  %s  set [\"on\"]", code == PORTAL_FAILED ? "ok  " : "FAIL");
@@ -379,48 +393,52 @@ int main(void) {
 
   // The light: the LED's initial value is not sent, and what the test writes to it does not go through `.set`.
   for (size_t i = 0; i < sizeof unlit / sizeof *unlit; i++) run(&unlit[i], &light, 0);
-  sure(!sets && !pin, "the first value of led, false, is not sent: set_led has not run");
+  sure(!sets && !pin, "the initial value of led, false, is not sent: set_led has not run");
   for (size_t i = 0; i < sizeof lighting / sizeof *lighting; i++) run(&lighting[i], &light, 0);
   sure(sets == 1 && pin, "set_led ran once, with true, before it was written to its variable");
-  sure(led, "led, the program's own variable: true, as the set left it");
+  sure(led, "led, the program's own variable: true after the set");
   led = false;
   run(&(const check){ "get", "['led']", NULL, PORTAL_OK, "false" }, &light, 0);
-  sure(sets == 1 && pin, "false, written to led by the program, did not pass set_led: the pin is still on");
+  sure(sets == 1 && pin, "false, written to led by the program, was not passed to set_led: the pin is still on");
   for (size_t i = 0; i < sizeof texts / sizeof *texts; i++) {
     uint8_t form[16], room[512];
     portal_writer w = PORTAL_WRITER(room);
-    portal_code code = portal_env_call(&light, made("['echo']", PORTAL_WRITER(form)), (portal_bytes){ texts[i].at, texts[i].size }, &w);
+    portal_code code = portal_space_call(&light, made("['echo']", PORTAL_WRITER(form)), (portal_bytes){ texts[i].at, texts[i].size }, &w);
     portal_bytes echoed = portal_written(&w);
     bool fine = code == PORTAL_OK && echoed.length == texts[i].size && !memcmp(echoed.at, texts[i].at, echoed.length);
     asked++;
     wrong += !fine;
-    printf("  %s  call [\"echo\"] with %s, in a room of its size  ->  %s\n", fine ? "ok  " : "FAIL", texts[i].what,
+    printf("  %s  call [\"echo\"] with %s, in a buffer of its size  ->  %s\n", fine ? "ok  " : "FAIL", texts[i].what,
            fine ? "the same bytes" : "something else");
   }
 
-  // The blinker: the test changes one of its own variables before the env receives any request.
-  sure(period == 500, "period, the program's own variable: 500, as it started, before anything is asked");
+  // The blinker: the test changes one of its own variables before the space receives any request.
+  sure(period == 500, "period, the program's own variable: 500, its initial value, before any request");
   high = 28;
   for (size_t i = 0; i < sizeof blinking / sizeof *blinking; i++) run(&blinking[i], &blinker, 0);
-  sure(period == 250, "period: 250, as the set left it");
+  sure(period == 250, "period: 250 after the set");
 
-  // The rules: what can be set, and where it goes.
+  // The rules: what can be set, and where the value is stored.
   sets = 0;
   for (size_t i = 0; i < sizeof ruling / sizeof *ruling; i++) run(&ruling[i], &rules, 0);
-  sure(!sets, "no `.set` ran for the first values");
+  sure(!sets, "no `.set` ran for the initial values");
   for (size_t i = 0; i < sizeof setting / sizeof *setting; i++) run(&setting[i], &rules, 0);
-  sure(sets == 5, "a `.set` ran for each value that reached it, 5 times, and hush, of a row that cannot be set, never");
+  sure(sets == 5, "a `.set` ran for each value that was passed to it, 5 times, and hush, of a property that cannot be set, never");
   sure(!count && !lit, "count and lit, the program's own variables: 0 and false, as nothing set them");
   kept = -1;
   lit = true;
   run(&(const check){ "get", "[]", NULL, PORTAL_OK,
                       "{'count': 0, 'lit': true, 'note': '', 'kept': -1, 'asked': 9, 'shown': 9, 'fixed': 'x', 'sent': 'y', 'quiet': false}" },
       &rules, 0);
-  sure(sets == 5, "-1, written to kept by the program, did not pass its `.set`, which refuses it");
+  sure(sets == 5, "-1, written to kept by the program, was not passed to its `.set`, which rejects it");
 
   for (size_t i = 0; i < sizeof making / sizeof *making; i++) run(&making[i], &makers, 0);
+  sure(PORTAL_SPACE_MAX_INPUTS == 8 && portal_space_valid(&eight) && !portal_space_valid(&nine),
+       "a function with 8 inputs is valid, and one with 9 is not");
+  run(&(const check){ "call", "['last']", "{'1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8}", PORTAL_OK, "8" }, &eight, 0);
+  run(&(const check){ "call", "['last']", "{'1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8, '9': 9}", PORTAL_FAILED, misfit }, &nine, 0);
   for (size_t i = 0; i < sizeof painting / sizeof *painting; i++) run(&painting[i], &paint, 0);
-  if (wrong) printf("%d of the %d answers are NOT as the type says\n", wrong, asked);
-  else printf("all %d answers are as the type says\n", asked);
+  if (wrong) printf("%d of the %d results are NOT as the type specifies\n", wrong, asked);
+  else printf("all %d results are as the type specifies\n", asked);
   return wrong ? 1 : 0;
 }

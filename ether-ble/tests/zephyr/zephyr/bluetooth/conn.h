@@ -20,7 +20,7 @@ struct bt_conn_cb {
   void (*connected)(struct bt_conn *conn, uint8_t err);
   void (*disconnected)(struct bt_conn *conn, uint8_t reason);
 };
-// Zephyr collects every set of callbacks registered this way. Here there is space for one, and the tests call it.
+// Zephyr collects every set of callbacks registered this way. Here there is room for one, and the tests call it.
 #define BT_CONN_CB_DEFINE(_name) const struct bt_conn_cb standin_conn_cb
 
 // For the tests: a connection begins and ends as it would in Zephyr, and the references taken and not released.

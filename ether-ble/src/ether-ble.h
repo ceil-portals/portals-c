@@ -79,7 +79,12 @@ typedef struct {
   bool (*send)(ether_ble *ble, uint32_t link, const uint8_t *packet, size_t size);
   // Gets the next item that arrived, waiting at most `wait_ms` for it: a packet on a link, or, with size 0, the
   // end of a link. The packet stays in place until the next call. Returns false if nothing arrived in that time.
-  bool (*receive)(ether_ble *ble, uint32_t *link, const uint8_t **packet, size_t *size, int32_t wait_ms);
+  //
+  // `who` is the identity of the packet's sender, as reported by the stack, or 0 if the stack identified nobody. The
+  // stack assigns the number of an identified peer: it is never 0, it is the same for every packet of that peer, and
+  // it is not a hash of an address or a key, because two peers can have the same hash. The ether does not interpret
+  // it, and does not read it for the end of a link.
+  bool (*receive)(ether_ble *ble, uint32_t *link, uint32_t *who, const uint8_t **packet, size_t *size, int32_t wait_ms);
 } ether_ble_stack;
 
 struct ether_ble {
@@ -90,6 +95,7 @@ struct ether_ble {
   // The ether's own state, all zero at the start.
   uint32_t listened;                            // the number of ids listened for
   uint32_t links[ETHER_BLE_MAX_LINKS];          // the link in each slot, or 0 if the slot is free
+  uint32_t who[ETHER_BLE_MAX_LINKS];            // the `who` of the latest packet in each slot
   ether_ble_joined joined[ETHER_BLE_MAX_LINKS]; // the frame being joined in each slot
   uint8_t frames[ETHER_BLE_MAX_LINKS][ETHER_BLE_FRAME_SIZE];
   uint8_t packet[ETHER_BLE_PACKET_SIZE]; // the packet being sent
@@ -106,9 +112,10 @@ void ether_ble_unlisten(ether *e, portal_bytes id, uint32_t link);
 // the frame is dropped: the core resends it later.
 void ether_ble_send(ether *e, uint32_t link, const uint8_t *frame, size_t length);
 // Calls the stack's `receive` once. A packet joins its link's frame: a link the ether does not know takes a free
-// slot, and if none is free the packet is dropped. A frame that is complete goes to ether_receive. An end frees
-// its link's slot and goes to ether_ended. While nothing is listened for, what arrives is dropped, and this
-// returns false. Returns true if a packet or an end arrived.
+// slot, and if none is free the packet is dropped. A frame that is complete goes to ether_receive, with the `who` of
+// its packets. If they do not all have the same `who`, the frame is dropped. An end frees its link's slot and goes to
+// ether_ended. While nothing is listened for, what arrives is dropped, and this returns false. Returns true if a
+// packet or an end arrived.
 bool ether_ble_poll(ether *e, int32_t wait_ms);
 
 // Sets up a BLE ether that is all zero: its functions and its stack. Returns it as an ether, to plug into

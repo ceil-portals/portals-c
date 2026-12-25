@@ -25,16 +25,22 @@ struct ether {
   void (*listen)(ether *e, portal_bytes id, uint32_t link);
   // Stops listening for frames addressed to this id on this link. After the last call the ether releases its medium.
   void (*unlisten)(ether *e, portal_bytes id, uint32_t link);
-  // Sends one frame on a link. The frame is the caller's own buffer: it is sent, or copied, before this returns.
+  // Sends one frame on a link. The frame is the caller's own buffer: it is sent, or copied, before this returns. An ether
+  // that cannot send the frame drops it, and one that has not sent it yet may replace it with the next frame of the same
+  // connection: a later frame carries what is not acknowledged again.
   void (*send)(ether *e, uint32_t link, const uint8_t *frame, size_t length);
   // Checks the medium, waiting at most `wait_ms`, and passes on what arrived, with ether_receive and
   // ether_ended. An ether with a `listen` passes nothing on while nothing is listened for. One without passes on
-  // every frame that arrives, and the core responds to a frame it does not know with the ended frame and gone.
-  // Returns true if something arrived.
+  // every frame that arrives, and the core responds with the ended frame and gone to a connection frame of a
+  // connection it does not know. Returns true if something arrived.
   bool (*poll)(ether *e, int32_t wait_ms);
 
+  // Set by the ether: this side can send only in the response to a frame that arrived, as a server over HTTP. Then the core
+  // sends what is not acknowledged in the response to every frame of the connection.
+  bool only_responds;
   portals_core *core;                                            // the core it carries frames for: set by ether_plug
   void (*handle)(const portal_event *event, portals_core *core); // the application's event callback: set by ether_on_event
+  uint32_t ticked_ms;                                            // the time of the core's last tick: set by ether_step
 };
 
 // Plugs an ether into a core, before the core is used: sets the core's table, and makes the ether pass what
@@ -46,10 +52,15 @@ bool ether_plug(ether *e, portals_core *core, const portal_api *api);
 // PORTAL_CALL that no action handles. An application that only exposes names with actions does not need one.
 void ether_on_event(ether *e, void (*handle)(const portal_event *event, portals_core *core));
 
-// One iteration of the application's loop: polls the ether for at most `wait_ms`, and if nothing arrived marks
-// unacknowledged entries to be resent (portal_tick), then sends what is queued (portal_flush). So `wait_ms` is
-// also how long a silence lasts before unacknowledged entries are resent.
-void ether_step(ether *e, int32_t wait_ms);
+// One iteration of the application's loop. `now_ms` is the current time in milliseconds, from any clock that does not
+// stop, such as Zephyr's k_uptime_get_32. Only differences are used, so it may wrap. In this order, the iteration:
+//   - ticks the core (portal_tick) if `wait_ms` have passed since its last tick;
+//   - sends what is queued (portal_flush);
+//   - polls the ether, for at most the time until the next tick;
+//   - sends what is queued then.
+// So the core is ticked once per `wait_ms`, whether frames arrive or not: unacknowledged entries are resent, and the
+// connection of a visitor that sends nothing becomes quiet. Set `wait_ms` well above the round-trip time.
+void ether_step(ether *e, uint32_t now_ms, int32_t wait_ms);
 
 // For the core's table: its three ether members, which reach the ether through the core's `ether` field.
 void ether_send(uint32_t link, const uint8_t *frame, size_t length, portals_core *core);

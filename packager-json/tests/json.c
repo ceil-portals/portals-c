@@ -5,9 +5,10 @@
 // smallest integers, floats, every escape, surrogates, nesting, and values that have no JSON form. Part 2 tests frames
 // in both directions, with every part that cannot be read. Part 3 runs the paradigm's test cases, from the file named
 // by the single argument, the paradigm's examples.txt: each valid frame is converted to text and back to the same
-// bytes, and each drop case must not convert; the valid frames that this file holds as text must convert to exactly
-// their bytes. Part 4 tests the rules through a core: text frames converted for portal_arrive, and the frames that the
-// core sends converted back. Part 5 tests the two size bounds of portals_json.h. Part 6 is a deterministic fuzz test.
+// bytes, and no frame of another version and no drop case converts to text; the valid frames that this file holds as
+// text must convert to exactly their bytes. Part 4 tests the rules, frames of another version, and payloads that cannot
+// be converted, through a core: text frames converted for portal_arrive, and the frames that the core sends converted
+// back. Part 5 tests the two size bounds of portals_json.h. Part 6 is a deterministic fuzz test.
 //
 // Every conversion here runs four times: with a capacity of 0, with exactly the capacity its result needs, with half of
 // that, and with spare capacity. Each must count the same length, and the result must be within the bound.
@@ -331,25 +332,28 @@ static const struct {
   { QUEUE("{\"index\":2,\"call\":\"\"}"), QUEUE_BYTES("81", "438202f6") }, { QUEUE("{\"index\":2,\"call\":5}"), QUEUE_BYTES("81", "438202f6") },
   { QUEUE("{\"index\":2,\"reply\":-1}"), QUEUE_BYTES("81", "438202f6") }, { QUEUE("{\"index\":2,\"reply\":\"1\"}"), QUEUE_BYTES("81", "438202f6") },
   { QUEUE("{\"index\":2,\"call\":\"a\",\"error\":{\"code\":\"failed\"}}"), QUEUE_BYTES("81", "4583026161f6") },
-  { QUEUE("{\"index\":2,\"call\":\"a\",\"payload\":1e400}"), QUEUE_BYTES("81", "4583026161f6") },
   { QUEUE("{\"index\":2,\"reply\":1,\"payload\":5,\"error\":{\"code\":\"failed\"}}"), QUEUE_BYTES("81", "44830201f6") },
   { QUEUE("{\"index\":2,\"reply\":1,\"error\":\"failed\"}"), QUEUE_BYTES("81", "44830201f6") },
   { QUEUE("{\"index\":2,\"reply\":1,\"error\":{\"message\":\"m\"}}"), QUEUE_BYTES("81", "44830201f6") },
   { QUEUE("{\"index\":2,\"reply\":1,\"error\":{\"code\":3}}"), QUEUE_BYTES("81", "44830201f6") },
   { QUEUE("{\"index\":2,\"reply\":1,\"error\":{\"code\":\"gone\",\"message\":5}}"), QUEUE_BYTES("81", "4584020104f6") },
-  { QUEUE("{\"index\":2,\"reply\":1,\"payload\":1e400}"), QUEUE_BYTES("81", "4584020100f6") },
   // Entries that can be read.
   { QUEUE("{\"index\":2,\"call\":\"a\",\"payload\":[1]}"), QUEUE_BYTES("81", "47830261614281" "01") },
   { QUEUE("{\"index\":2,\"reply\":1,\"error\":{\"code\":\"busy\"}}"), QUEUE_BYTES("81", "4483020103") }, // a code it does not know: failed
   { QUEUE("{\"index\":2,\"reply\":1,\"error\":{\"code\":\"unknown\",\"message\":\"no\"}}"), QUEUE_BYTES("81", "4784020102626e6f") },
   { QUEUE("{\"index\":2,\"reply\":1,\"payload\":null}"), QUEUE_BYTES("81", "468402010041f6") }, // the value null
   { QUEUE("{\"index\":2,\"reply\":1}"), QUEUE_BYTES("81", "4483020100") },                   // nothing
+  { QUEUE("{\"index\":2,\"call\":\"a\",\"payload\":1e400}"), QUEUE_BYTES("81", "468302616141ff") }, // a payload that cannot be converted
+  { QUEUE("{\"index\":2,\"reply\":1,\"payload\":[-1e400]}"), QUEUE_BYTES("81", "468402010041ff") },
   { QUEUE("{\"index\":2,\"call\":\"a\"},7,{\"index\":3,\"call\":\"a\"}"), QUEUE_BYTES("83", "4482026161" "4281f6" "4482036161") },
   // The ended frame.
   { ENDED("{\"code\":\"gone\"}"), "8403" SENSOR A1 "04" }, { ENDED("{\"code\":\"gone\",\"message\":\"left\",\"x\":1}"), "8503" SENSOR A1 "04646c656674" },
   { ENDED("{\"code\":\"busy\",\"message\":\"later\"}"), "8503" SENSOR A1 "03656c61746572" }, { ENDED("5"), "8403" SENSOR A1 "f6" },
   { ENDED("{}"), "8403" SENSOR A1 "f6" }, { ENDED("{\"code\":4}"), "8403" SENSOR A1 "f6" }, { ENDED("null"), "8403" SENSOR A1 "f6" },
   { ENDED("{\"code\":\"gone\",\"message\":1}"), "8503" SENSOR A1 "04f6" },
+  // In an entry and in an error, the key `v` of a frame of another version is an unknown key, and so is `V` anywhere.
+  { QUEUE("{\"index\":2,\"call\":\"a\",\"v\":2}"), QUEUE_BYTES("81", "4482026161") }, { ENDED("{\"code\":\"gone\",\"v\":2}"), "8403" SENSOR A1 "04" },
+  { HEAD "\"V\":2,\"sync\":5,\"queue\":[]}", QUEUE_BYTES("80", "") },
   // Not a frame (rule 13).
   { "[]", NULL }, { "5", NULL }, { "{}", NULL }, { "{\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL },
   { "{\"from\":5,\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL }, { "{\"from\":\"\",\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL },
@@ -357,7 +361,17 @@ static const struct {
   { "{\"from\":\"a 1\",\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL }, { "{\"from\":\"a1\",\"to\":\"sens\xc3\xb6r\",\"sync\":0,\"queue\":[]}", NULL },
   { "{\"from\":\"\\u0000\",\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL }, { "{\"from\":\"a1\",\"to\":\"sensor\"}", NULL },
   { HEAD "\"sync\":0,\"queue\":[],\"error\":null}", NULL }, { HEAD "\"sync\":0,\"queue\":[]", NULL }, { "", NULL },
+  { "{\"v\":2,\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL }, { "{\"v\":2,\"from\":\"\",\"to\":\"sensor\",\"sync\":0,\"queue\":[]}", NULL },
+  { "{\"v\":2,\"from\":\"a1\",\"to\":5,\"error\":{\"code\":\"gone\"}}", NULL },
 };
+
+// Frames of another version, from "a1" to "sensor" (rule 20): the key `v` has any value, and only the ids are read.
+static const char *const other_version_texts[] = {
+  "{\"v\":2,\"from\":\"a1\",\"to\":\"sensor\",\"sync\":0,\"queue\":[{\"index\":1,\"call\":\"@enter\"}]}", HEAD "\"error\":{\"code\":\"gone\"},\"v\":2}",
+  HEAD "\"v\":1}", HEAD "\"v\":null}", HEAD "\"v\":\"2\"}", HEAD "\"v\":{\"from\":5}}", HEAD "\"v\":2,\"v\":null}", HEAD "\"\\u0076\":2}",
+  HEAD "\"v\":2,\"sync\":\"5\",\"queue\":7,\"error\":7}",
+};
+#define OTHER_VERSION "8309" A1 SENSOR // [9, "a1", "sensor"]
 
 // A frame to text: the expected text, or NULL if the function returns false.
 static const struct {
@@ -382,6 +396,7 @@ static const struct {
   { "8500" A1 SENSOR "05" "81" "44820261ff", NULL },        // a call whose name is not UTF-8
   { "8400" A1 SENSOR "f6", NULL }, { "8500" A1 SENSOR "05" "f6", NULL }, { "8500" A1 SENSOR "05" "81" "438202f6", NULL },
   { "8500" A1 SENSOR "05" "82" "4482026161", NULL },       // two entries in the head, one in the frame
+  { OTHER_VERSION, NULL }, { "8504" A1 SENSOR "05" "80", NULL }, // frames of another version
   { "", NULL }, { "f6", NULL }, { "8200626131", NULL },
 };
 
@@ -396,9 +411,18 @@ static void frames(void) {
     printf("        text %s\n", frame_text_cases[i].text);
     show("bytes", got, true);
   }
-  check("frames from text: every part that cannot be read becomes null at the position where the core cannot read it, "
-        "unknown keys and codes, duplicate keys, and text that is not a frame",
+  check("frames from text: every part that cannot be read becomes null at the position where the core cannot read it, a payload "
+        "that cannot be converted becomes FF, unknown keys and codes, duplicate keys, and text that is not a frame",
         !failures);
+  failures = 0;
+  for (size_t i = 0; i < sizeof other_version_texts / sizeof *other_version_texts; i++) {
+    portal_bytes got = convert_text(portal_json_to_frame, other_version_texts[i]);
+    if (same_bytes(got, unhex(OTHER_VERSION, buffer, sizeof buffer))) continue;
+    failures++;
+    printf("        text %s\n", other_version_texts[i]);
+    show("bytes", got, true);
+  }
+  check("frames of another version from text: a list of 9 and the two ids, for any value of the key `v`, and whatever else the text holds", !failures);
   failures = 0;
   for (size_t i = 0; i < sizeof frame_byte_cases / sizeof *frame_byte_cases; i++) {
     portal_bytes bytes = unhex(frame_byte_cases[i].hex, buffer, sizeof buffer);
@@ -409,7 +433,7 @@ static void frames(void) {
     show("text", got, false);
   }
   check("frames as text: the ended frame as the core reads it, codes above 5, a reply whose payload has no JSON form, "
-        "extra items after those that the layout defines, and frames with a part that cannot be read",
+        "extra items after those that the layout defines, frames with a part that cannot be read, and frames of another version",
         !failures);
 }
 
@@ -459,25 +483,26 @@ static const struct {
 static bool paradigm_seen[sizeof paradigm_texts / sizeof *paradigm_texts];
 static uint8_t text_buffer[1 << 16], frame_buffer[1 << 16];
 
-// Runs one line of examples.txt: `valid <hex> <name>` or `drop <hex> <name>`, `size` bytes at `line`.
+// Runs one line of examples.txt, `size` bytes at `line`: `valid <hex> <name>`, `other <hex> <name>` or
+// `drop <hex> <name>`.
 static void paradigm_case(const char *line, size_t size) {
   static char hex[8192];
   char title[8300];
   size_t kind = 0, end;
   while (kind < size && line[kind] != ' ') kind++;
   for (end = kind + 1; end < size && line[end] != ' ';) end++;
-  bool valid = kind == 5 && !memcmp(line, "valid", 5), drop = kind == 4 && !memcmp(line, "drop", 4);
-  bool formed = (valid || drop) && end < size && end - kind - 1 < sizeof hex;
+  bool valid = kind == 5 && !memcmp(line, "valid", 5), other = kind == 5 && !memcmp(line, "other", 5), drop = kind == 4 && !memcmp(line, "drop", 4);
+  bool formed = (valid || other || drop) && end < size && end - kind - 1 < sizeof hex;
   if (formed) memcpy(hex, line + kind + 1, end - kind - 1), hex[end - kind - 1] = 0;
   portal_bytes bytes = formed ? unhex(hex, frame_buffer, sizeof frame_buffer) : PORTAL_NONE;
   const char *name = line + (formed ? end + 1 : 0);
   size_t name_size = formed ? size - end - 1 : size;
-  snprintf(title, sizeof title, "%s %.*s", valid ? "valid" : drop ? "drop" : "a line that is not a test case:", (int)name_size, name);
+  snprintf(title, sizeof title, "%s %.*s", valid ? "valid" : other ? "other" : drop ? "drop" : "a line that is not a test case:", (int)name_size, name);
   if (!bytes.at) {
     check(title, false);
     return;
   }
-  if (drop) {
+  if (!valid) { // the core sends no frame of another version, so it has no text either
     check(title, !convert_checked(portal_frame_to_json, bytes, text_buffer, sizeof text_buffer).at);
     return;
   }
@@ -528,9 +553,23 @@ static bool paradigm(const char *path) {
 static char sent_frames[1 << 14]; // the frames the core sent since the last frame it received, as text, one per line
 static size_t sent_length;
 static struct {
-  int opens, closes, replies;
+  int opens, closes, calls, replies;
   portal_code closed, replied; // the code of the latest PORTAL_CLOSE and PORTAL_REPLY
+  bool unreadable;             // every reader of the core fails on the payload of the latest PORTAL_CALL or PORTAL_REPLY
 } events;
+
+// Returns whether there is a payload, and every function of the core that reads a value fails on it.
+static bool is_unreadable(portal_bytes payload) {
+  portal_reader number = portal_reader_of(payload), truth = number;
+  portal_read_int(&number), portal_read_bool(&truth);
+  bool fails = payload.at && !number.at && !truth.at;
+  for (uint8_t type = PORTAL_UINT; type <= PORTAL_SIMPLE; type++) {
+    portal_reader item = portal_reader_of(payload), bytes = item;
+    portal_read(&item, type), portal_read_bytes(&bytes, type);
+    fails = fails && !item.at && !bytes.at;
+  }
+  return fails;
+}
 
 static void send_text(uint32_t link, const uint8_t *frame, size_t length, portals_core *core) {
   (void)link, (void)core;
@@ -561,7 +600,7 @@ static const portal_api text_api = { .etherSend = send_text, .etherListen = port
 static portals_core host, visitor;
 
 // Passes one frame of text to a core, as an ether whose medium carries text does, and returns the frames that the core
-// sent, as text.
+// sent, as text. The application ends each call that it gets with failed.
 static const char *arrive(portals_core *core, const char *format, ...) {
   static char text[4096];
   va_list values;
@@ -572,11 +611,14 @@ static const char *arrive(portals_core *core, const char *format, ...) {
   memset(&events, 0, sizeof events);
   portal_bytes frame = convert_checked(portal_json_to_frame, portal_bytes_of(text), frame_buffer, sizeof frame_buffer);
   portal_arrival arrival = portal_arrive(1, 0, frame.at, frame.length);
+  arrival.piece.only_responds = core == &host; // the host is a server over HTTP
   portal_event event;
   while (portal_next(core, &arrival, &event)) {
     events.opens += event.type == PORTAL_OPEN;
     if (event.type == PORTAL_CLOSE) events.closes++, events.closed = event.code;
     if (event.type == PORTAL_REPLY) events.replies++, events.replied = event.code;
+    if (event.type == PORTAL_CALL) events.calls++, portal_fail(core, &event.ref, PORTAL_FAILED, NULL);
+    if (event.type == PORTAL_REPLY || event.type == PORTAL_CALL) events.unreadable = is_unreadable(event.body);
   }
   portal_flush(core);
   return sent_frames;
@@ -614,15 +656,19 @@ static void rules(void) {
       "\"description\":\"A temperature sensor\",\"actions\":{\"read\":{}}}}]}" },
     { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40962,\"queue\":[{\"index\":3,\"call\":\"read\"}]}",
       "{\"from\":\"sensor\",\"to\":\"3a1aa6e23fe54021\",\"sync\":3,\"queue\":[{\"index\":40963,\"reply\":3,\"payload\":{\"celsius\":21}}]}" },
-    { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40963,\"queue\":[]}",
-      "{\"from\":\"sensor\",\"to\":\"3a1aa6e23fe54021\",\"sync\":3,\"queue\":[]}" },
-    { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40963,\"queue\":[]}", "" }, // resent: the host has nothing more to send
+    { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40962,\"queue\":[{\"index\":3,\"call\":\"read\"}]}", // resent, because its response was lost
+      "{\"from\":\"sensor\",\"to\":\"3a1aa6e23fe54021\",\"sync\":3,\"queue\":[{\"index\":40963,\"reply\":3,\"payload\":{\"celsius\":21}}]}" },
+    { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40962,\"queue\":[]}", // a frame with no entry gets it too
+      "{\"from\":\"sensor\",\"to\":\"3a1aa6e23fe54021\",\"sync\":3,\"queue\":[{\"index\":40963,\"reply\":3,\"payload\":{\"celsius\":21}}]}" },
+    { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40963,\"queue\":[]}", "" }, // the host has nothing to send
+    { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"sync\":40963,\"queue\":[]}", "" }, // resent
     { "{\"from\":\"3a1aa6e23fe54021\",\"to\":\"sensor\",\"error\":{\"code\":\"gone\",\"message\":\"left\"}}", "" },
   };
   bool all = true;
   for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) all = all && (arrive(&host, "%s", steps[i][0]), sent_frames_are("%s", steps[i][1]));
-  check("the exchange in the paradigm's section \"Over HTTP\", as text on both sides, with its first and fourth "
-        "requests resent (the payload of the reply to @describe is this core's own, not the paradigm's)",
+  check("the exchange in the paradigm's section \"Over HTTP\", as text on both sides, with its first, third and fourth "
+        "requests resent, and a frame with no entry before the reply is acknowledged (the payload of the reply to @describe is this "
+        "core's own, not the paradigm's)",
         all && events.closes == 1 && events.closed == PORTAL_GONE);
 
   arrive(&host, "{\"from\":\"stranger\",\"to\":\"sensor\",\"sync\":\"x\",\"queue\":[]}");
@@ -636,15 +682,11 @@ static void rules(void) {
     { "an entry that is not an object", "\"sync\":40962,\"queue\":[3]" },
     { "the next entry, a call that carries an error", "\"sync\":40962,\"queue\":[{\"index\":3,\"call\":\"read\",\"error\":{\"code\":\"gone\"}}]" },
     { "the next entry, a call with an empty name", "\"sync\":40962,\"queue\":[{\"index\":3,\"call\":\"\"}]" },
-    { "the next entry, a payload nested 65 deep", "\"sync\":40962,\"queue\":[{\"index\":3,\"call\":\"read\",\"payload\":%s}]" },
   };
-  char deep[2 * 65 + 1];
-  memset(deep, '[', 65), memset(deep + 65, ']', 65), deep[130] = 0;
   for (size_t i = 0; i < sizeof broken / sizeof *broken; i++) {
-    char name[160], frame[512];
+    char name[160];
     bool open = open_connection("b1");
-    snprintf(frame, sizeof frame, broken[i][1], deep);
-    arrive(&host, "{\"from\":\"b1\",\"to\":\"sensor\",%s}", frame);
+    arrive(&host, "{\"from\":\"b1\",\"to\":\"sensor\",%s}", broken[i][1]);
     snprintf(name, sizeof name, "%s ends a known connection with failed", broken[i][0]);
     check(name, open && sent_frames_are("{\"from\":\"sensor\",\"to\":\"b1\",\"error\":{\"code\":\"failed\"}}") && events.closes == 1 &&
                   events.closed == PORTAL_FAILED);
@@ -666,7 +708,7 @@ static void rules(void) {
         open && sent_frames_are("") && events.closes == 1 && events.closed == PORTAL_FAILED);
 
   visitor.api = &text_api;
-  uint32_t visit = portal_enter(&visitor, "sensor", 1);
+  uint32_t visit = portal_open(&visitor, "sensor", 1);
   portal_flush(&visitor);
   bool entering = sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"sync\":0,\"queue\":[{\"index\":1,\"call\":\"@enter\"}]}");
   arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":1,\"queue\":[{\"index\":7,\"reply\":1}]}");
@@ -677,14 +719,127 @@ static void rules(void) {
          (unsigned)call);
   check("a visitor core reads an unknown code in a reply as failed",
         entering && in && call == 2 && events.replies == 1 && events.replied == PORTAL_FAILED);
-  portal_leave(&visitor, visit);
+  portal_close(&visitor, visit);
   sent_length = 0;
-  visit = portal_enter(&visitor, "sensor", 1);
+  visit = portal_open(&visitor, "sensor", 1);
   arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":1,\"queue\":[{\"index\":7,\"reply\":1,\"payload\":1,"
                    "\"error\":{\"code\":\"denied\"}}]}");
   check("a reply to @enter that cannot be read ends the visit with failed",
         visit && sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"error\":{\"code\":\"failed\"}}") && events.closes == 1 &&
           events.closed == PORTAL_FAILED);
+}
+
+// Frames of another version (rule 20), with several values of the key `v`, and with the key twice.
+static void other_versions(void) {
+  static const char *const keys[] = { "\"v\":2", "\"v\":1", "\"v\":null", "\"v\":\"2\"", "\"v\":2,\"v\":null" };
+  bool rejected = true, ended = true, visit_ended = true;
+  for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+    arrive(&host, "{%s,\"from\":\"f1\",\"to\":\"sensor\",\"sync\":0,\"queue\":[{\"index\":1,\"call\":\"@enter\"}]}", keys[i]);
+    rejected = sent_frames_are("{\"from\":\"sensor\",\"to\":\"f1\",\"error\":{\"code\":\"failed\"}}") && !events.opens && !events.closes &&
+               !events.calls && rejected;
+    arrive(&host, "{\"from\":\"f1\",\"to\":\"sensor\",\"sync\":40961,\"queue\":[]}"); // the next frame, if a connection had begun
+    rejected = sent_frames_are("{\"from\":\"sensor\",\"to\":\"f1\",\"error\":{\"code\":\"gone\"}}") && rejected;
+
+    bool open = open_connection("f1");
+    arrive(&host, "{%s,\"from\":\"f1\",\"to\":\"sensor\",\"sync\":40962,\"queue\":[]}", keys[i]);
+    ended = open && sent_frames_are("{\"from\":\"sensor\",\"to\":\"f1\",\"error\":{\"code\":\"failed\"}}") && events.closes == 1 &&
+            events.closed == PORTAL_FAILED && ended;
+
+    uint32_t visit = portal_open(&visitor, "sensor", 1);
+    portal_flush(&visitor);
+    arrive(&visitor, "{%s,\"from\":\"sensor\",\"to\":\"0000000000000000\",\"error\":{\"code\":\"gone\"}}", keys[i]);
+    visit_ended = visit && sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"error\":{\"code\":\"failed\"}}") && events.closes == 1 &&
+                  events.closed == PORTAL_FAILED && visit_ended;
+    portal_close(&visitor, visit); // does nothing if the visit has ended
+  }
+  check("a host gets a frame with the key `v` from a visitor that it does not know, whatever the key's value: failed, and no connection begins", rejected);
+  check("a host gets such a frame in an open connection: the connection ends with failed", ended);
+  check("a visitor that is entering gets such a frame from the host: the visit ends with failed", visit_ended);
+  arrive(&host, "{\"v\":2,\"from\":\"f1\",\"to\":\"elsewhere\",\"sync\":0,\"queue\":[{\"index\":1,\"call\":\"@enter\"}]}");
+  bool silent = sent_frames_are("");
+  arrive(&host, "{\"v\":2,\"from\":\"\",\"to\":\"sensor\",\"sync\":0,\"queue\":[{\"index\":1,\"call\":\"@enter\"}]}");
+  check("a frame with the key `v` for a name that is not exposed, and one whose `from` is not an id, get no response", sent_frames_are("") && silent);
+}
+
+// Three actions: `levels` returns how many arrays its payload has, one inside the other, `read` does not read its payload,
+// and `echo` returns it.
+static portal_code count_levels(const portal_event *call, portal_writer *answer, const void *context) {
+  portal_reader r = portal_reader_of(call->body);
+  uint32_t levels = 1;
+  (void)context;
+  while (portal_read(&r, PORTAL_LIST)) levels++;
+  if (!r.at) return PORTAL_FAILED;
+  portal_write(answer, PORTAL_UINT, levels);
+  return PORTAL_OK;
+}
+static portal_code echo(const portal_event *call, portal_writer *answer, const void *context) {
+  (void)context;
+  portal_write_packed(answer, call->body);
+  return PORTAL_OK;
+}
+static const portal_action reader_actions[] = { { "levels", count_levels }, { "read", read_celsius }, { "echo", echo } };
+
+// Payloads that cannot be converted: only the call with such a payload fails.
+static void payloads(void) {
+  char deep[2 * 65 + 1], fits[2 * 64 + 1];
+  memset(deep, '[', 65), memset(deep + 65, ']', 65), deep[130] = 0;
+  memset(fits, '[', 64), memset(fits + 64, ']', 64), fits[128] = 0;
+  char deeper[2 * 300 + 1]; // from a side with a higher limit: more than twice the levels that this side converts
+  memset(deeper, '[', 300), memset(deeper + 300, ']', 300), deeper[600] = 0;
+  const struct {
+    const char *action, *payload, *reply, *name;
+  } calls[] = {
+    { "levels", fits, "\"payload\":64", "a call with a payload nested 64 deep: the action reads it" },
+    { "levels", deep, "\"error\":{\"code\":\"failed\"}",
+      "a call with a payload nested 65 deep: the action that reads it replies with failed, and the connection stays open" },
+    { "levels", "1e400", "\"error\":{\"code\":\"failed\"}",
+      "a call with a number too large for a 64-bit float: the action that reads it replies with failed, and the connection stays open" },
+    { "read", deep, "\"payload\":{\"celsius\":21}", "a call with a payload nested 65 deep: an action that does not read it runs" },
+    { "echo", deep, "\"error\":{\"code\":\"failed\",\"message\":\"the value has no JSON form\"}",
+      "a call with a payload nested 65 deep: the reply of an action that returns it is failed, because it has no JSON form" },
+    { "write", deep, "\"error\":{\"code\":\"unknown\"}", "a call with a payload nested 65 deep, to an action that does not exist: unknown" },
+    { "levels", deeper, "\"error\":{\"code\":\"failed\"}",
+      "a call with a payload nested 300 deep: the action that reads it replies with failed, and the connection stays open" },
+    { "levels", "[]", "\"payload\":1", "after all of these calls, the next one on the same connection runs" },
+  };
+  portal_expose(&host, "reader", "reads payloads", PORTAL_ACTIONS(reader_actions), NULL);
+  arrive(&host, "{\"from\":\"e1\",\"to\":\"reader\",\"sync\":0,\"queue\":[{\"index\":1,\"call\":\"@enter\",\"payload\":%s}]}", deep);
+  bool open = sent_frames_are("{\"from\":\"reader\",\"to\":\"e1\",\"sync\":1,\"queue\":[{\"index\":40961,\"reply\":1}]}");
+  for (int i = 0; i < (int)(sizeof calls / sizeof *calls); i++) {
+    arrive(&host, "{\"from\":\"e1\",\"to\":\"reader\",\"sync\":%d,\"queue\":[{\"index\":%d,\"call\":\"%s\",\"payload\":%s}]}", 40961 + i, 2 + i,
+           calls[i].action, calls[i].payload);
+    check(calls[i].name, open && !events.closes &&
+                           sent_frames_are("{\"from\":\"reader\",\"to\":\"e1\",\"sync\":%d,\"queue\":[{\"index\":%d,\"reply\":%d,%s}]}", 2 + i, 40962 + i,
+                                           2 + i, calls[i].reply));
+  }
+
+  uint32_t visit = portal_open(&visitor, "sensor", 1);
+  portal_flush(&visitor);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":1,\"queue\":[{\"index\":7,\"reply\":1,\"payload\":%s}]}", deep);
+  check("the reply to @enter with a payload nested 65 deep: its payload is not read, and the visit opens", events.opens == 1 && !events.closes);
+  portal_call(&visitor, visit, "read", PORTAL_NONE);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":2,\"queue\":[{\"index\":8,\"reply\":2,\"payload\":%s}]}", deep);
+  check("a reply with a payload nested 65 deep: the application gets a value that every reader fails on, and the visit stays open",
+        events.replies == 1 && events.replied == PORTAL_OK && events.unreadable && !events.closes &&
+          sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"sync\":8,\"queue\":[]}"));
+  portal_call(&visitor, visit, "read", PORTAL_NONE);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":3,\"queue\":[{\"index\":9,\"reply\":3,\"payload\":{\"celsius\":21}}]}");
+  check("after that reply, the next call of the same visit gets its reply",
+        events.replies == 1 && events.replied == PORTAL_OK && !events.unreadable && !events.closes);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":3,\"queue\":[{\"index\":10,\"call\":\"changed\",\"payload\":%s}]}", deep);
+  check("a call of the host with a payload nested 65 deep: the application gets it with a value that every reader fails on, and only that call fails",
+        events.calls == 1 && events.unreadable && !events.closes &&
+          sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"sync\":10,\"queue\":[{\"index\":4,\"reply\":10,\"error\":{\"code\":\"failed\"}}]}"));
+  portal_call(&visitor, visit, "read", PORTAL_NONE);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":5,\"queue\":[{\"index\":11,\"reply\":5,\"payload\":%s}]}", deeper);
+  check("a reply with a payload nested 300 deep: the application gets a value that every reader fails on, and the visit stays open",
+        events.replies == 1 && events.replied == PORTAL_OK && events.unreadable && !events.closes &&
+          sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"sync\":11,\"queue\":[]}"));
+  portal_call(&visitor, visit, "read", PORTAL_NONE);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":6,\"queue\":[{\"index\":12,\"reply\":6,\"payload\":{\"celsius\":21}}]}");
+  check("after that reply too, the next call of the same visit gets its reply",
+        events.replies == 1 && events.replied == PORTAL_OK && !events.unreadable && !events.closes);
+  portal_close(&visitor, visit);
 }
 
 // ── part 5: the size bounds ──────────────────────────────────────────────────
@@ -788,6 +943,8 @@ static void fuzz(void) {
   }
   for (size_t i = 0; i < sizeof frame_byte_cases / sizeof *frame_byte_cases && frame_count < 256; i++)
     if ((frames[frame_count] = unhex(frame_byte_cases[i].hex, frame_buffers[frame_count], sizeof frame_buffers[frame_count])).length) frame_count++;
+  // The frames of these texts are not in `frames`, because they do not convert to text.
+  for (size_t i = 0; i < sizeof other_version_texts / sizeof *other_version_texts; i++) texts[text_count++] = portal_bytes_of(other_version_texts[i]);
   fuzz_core.api = &fuzz_api;
   portal_expose(&fuzz_core, "sensor", "A temperature sensor", PORTAL_ACTIONS(sensor_actions), NULL);
   for (int i = 0; i < MUTATIONS; i++) { // text, as it arrives
@@ -848,6 +1005,8 @@ int main(int argc, char **argv) {
   if (!paradigm(argv[1])) return 1;
   printf("4. the rules through a core\n");
   rules();
+  other_versions();
+  payloads();
   printf("5. the size bounds\n");
   bounds();
   printf("6. the fuzz test\n");

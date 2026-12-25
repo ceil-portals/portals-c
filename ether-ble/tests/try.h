@@ -6,7 +6,8 @@
 // `receive` takes the next one from the list the other side fills. Each side runs the loop of ether.h,
 // ether_step, one step at a time, when something is waiting for it, and both do when the air is empty and
 // something is still awaited. Each test defines how its device takes a step: `device_moves` when the air holds
-// something for it, `device_rests` when it does not. Each test is a separate program that includes this once.
+// something for it, `device_rests` after a second in which nothing arrived. Each test is a separate program that
+// includes this once.
 #include "ether-ble.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -91,6 +92,8 @@ typedef struct {
   unsigned sent;  // the packets passed to `send`
   uint32_t copy;  // every packet of link 1 is also sent on this link, or none if 0
   packet taken;   // what `receive` returned last, which stays until the next call
+  // The `who` that `receive` reports for the packets on each link: 0, for nobody, unless a test sets it.
+  uint32_t who[4];
 } made_up;
 
 static size_t made_up_room(ether_ble *ble, uint32_t link) {
@@ -105,11 +108,12 @@ static bool made_up_send(ether_ble *ble, uint32_t link, const uint8_t *bytes, si
   if (side->copy && link == 1) post(side->to, side->copy, bytes, size);
   return true;
 }
-static bool made_up_receive(ether_ble *ble, uint32_t *link, const uint8_t **bytes, size_t *size, int32_t wait_ms) {
+static bool made_up_receive(ether_ble *ble, uint32_t *link, uint32_t *who, const uint8_t **bytes, size_t *size, int32_t wait_ms) {
   made_up *side = ble->context;
   (void)wait_ms; // nothing waits here: an empty list is a silence
   if (!next_packet(side->from, &side->taken)) return false;
   *link = side->taken.link;
+  *who = side->who[side->taken.link];
   *bytes = side->taken.bytes;
   *size = side->taken.size;
   return true;
@@ -131,9 +135,10 @@ static const portal_api api = ETHER_API(portal_anyone, random32);
 
 static const uint8_t hello[] = { 0x65, 'h', 'e', 'l', 'l', 'o' }; // the string "hello", packed
 
-// What the device's handle callback received: the number of visitor connections that opened and that ended, and
-// the latest close's code and message. Also how often the lamp's actions served a call.
+// What the device's handle callback received: the number of visitor connections that opened and that ended, the
+// latest open, and the latest close's code and message. Also how often the lamp's actions served a call.
 static unsigned served, opens, closes;
+static portal_event last_open;
 static portal_code closed_with;
 static char closed_saying[64];
 
@@ -168,7 +173,10 @@ static portal_bytes about(void) {
 
 static void serve(const portal_event *event, portals_core *core) {
   (void)core;
-  opens += event->type == PORTAL_OPEN;
+  if (event->type == PORTAL_OPEN) {
+    opens++;
+    last_open = *event;
+  }
   if (event->type == PORTAL_CLOSE) {
     closes++;
     closed_with = event->code;
@@ -239,7 +247,7 @@ static bool waits(void) {
 
 // Enters "lamp" through a link, as visit `slot`. The loop sends what it queues.
 static uint32_t enter(size_t slot, uint32_t link) {
-  return entering[slot] = portal_enter(&visitor, "lamp", link);
+  return entering[slot] = portal_open(&visitor, "lamp", link);
 }
 
 // Calls an action, as call `slot`. The loop sends it.
@@ -255,24 +263,31 @@ static bool answered(size_t slot, portal_code code, portal_bytes body) {
 
 // ── the loop ─────────────────────────────────────────────────────────────────
 
+static uint32_t now; // the clock, in milliseconds. It moves on where a test lets a second pass
+
 static bool device_moves(void);
 static void device_rests(void);
 
+// Steps the device until the air holds nothing for it, at most 1,000 times.
+static void device_reads(void) {
+  for (int i = 0; i < 1000 && device_moves(); i++) continue;
+}
+
 // Steps each side whose air holds something, until the air is empty and the visitor is waiting for nothing.
-// While the air is empty and something is still awaited, both sides step with nothing arriving, at most `rests`
-// times. Returns false if something is still awaited.
+// While the air is empty and something is still awaited, a second passes and both sides step, at most `rests`
+// times. Returns false if something is still awaited, or after 5,000 steps.
 static bool settle(int rests) {
-  for (long moves = 0; moves < 200000; moves++) {
+  for (int moves = 0; moves < 5000; moves++) {
     bool moved = device_moves();
     if (to_visitor.count) {
       moved = true;
-      ether_step(visitor_ether, 1000);
+      ether_step(visitor_ether, now, 1000);
     }
     if (moved) continue;
     if (!waits()) return true;
     if (rests-- <= 0) return false;
     device_rests();
-    ether_step(visitor_ether, 1000);
+    ether_step(visitor_ether, now, 1000);
   }
   return false;
 }

@@ -8,15 +8,17 @@
 //
 //   A connection frame    {"from":…,"to":…,"sync":…,"queue":[entry,…]}       [0, from, to, sync, [entry, ...]]
 //   The ended frame       {"from":…,"to":…,"error":{"code":…,"message":…}}   [3, from, to, code, message?]
+//   A frame of            {"v":…,"from":…,"to":…,…}                          [OTHER_VERSION, from, to]
+//     another version
 //   An entry that calls   {"index":…,"call":…,"payload":…}                    [index, name, payload?]
 //   An entry that replies {"index":…,"reply":…,"payload":…}                   [index, reply, 0, payload?]
 //                      or {"index":…,"reply":…,"error":{"code":…,"message":…}} [index, reply, code, message?]
 //
 // A code is a string in text and a number in bytes: denied 1, unknown 2, failed 3, gone 4, timeout 5. What counts is
-// whether a key is present, not what its value is: "queue": null is a connection frame whose queue cannot be read, and
-// "payload": null is the payload null. `sync`, `index` and `reply` are integers from 0 to 4294967295 in any notation
-// (1, 1.0, 1e0), parsed the same way as a number in a value. 0 is passed through, and the core decides what to do with
-// it.
+// whether a key is present, not what its value is: "queue": null is a connection frame whose queue cannot be read,
+// "payload": null is the payload null, and "v": null is the key of a frame of another version. Of such a frame, only the
+// two ids are read. `sync`, `index` and `reply` are integers from 0 to 4294967295 in any notation (1, 1.0, 1e0), parsed
+// the same way as a number in a value. 0 is passed through, and the core decides what to do with it.
 //
 // A PART THAT CANNOT BE READ
 //
@@ -33,10 +35,9 @@
 //   a readable `index`, with both `call` and `reply`, with neither, with    <[index, null]>
 //     a `call` that is not a non-empty string, or with a `reply` that
 //     cannot be read
-//   a call that also has `error`, or whose payload cannot be converted      <[index, name, null]>
+//   a call that also has `error`                                            <[index, name, null]>
 //   a reply with both `payload` and `error`, an `error` that is not an      <[index, reply, null]>
 //     object, or a `code` that is missing or not a string
-//   a reply whose payload cannot be converted                               <[index, reply, 0, null]>
 //   a reply with a readable code, and a `message` that is not a string      <[index, reply, code, null]>
 //   the ended frame: an `error` that is not an object, or a `code` that     [3, from, to, null]
 //     is missing or not a string
@@ -52,21 +53,40 @@
 // when its code cannot be read, and with its code and no message when only its message cannot be read. Truncating a
 // list instead would not work: [2, "read"], for a call that also carries an error, reads as a whole call.
 //
+// A PAYLOAD THAT CANNOT BE CONVERTED
+//
+// A payload that is nested too deep, or that holds a number too large for a 64-bit float, is not such a part: the core
+// does not read payloads, so it can accept the entry. The payload becomes the byte FF: <[index, name, <ff>]>, or
+// <[index, reply, 0, <ff>]>. In CBOR, FF ends an item of indefinite length. It is not a value, so every reader fails on
+// it, and the connection stays open.
+//
 // HOW IT READS
 //
 // Text is first checked as JSON in one pass, which keeps a bit per open array or object, up to READ_DEPTH. Then it is
-// walked: skipping a value only counts brackets. A value is converted token by token: an array or an object is counted
-// before its head is written, and a payload or an entry is converted once to count its bytes and once more to write
-// them, so every function runs in time proportional to its input times the depth of its values. Bytes are read with a
-// stack of the items left in each open list and map, up to VALUE_DEPTH.
+// walked: skipping a value only counts brackets. A value is converted token by token, and a payload or an entry is
+// converted once to count its bytes and once more to write them.
+//
+// The head of a list or a map states how many items it has, which is known when its array or object ends. So one byte is
+// reserved for the head, the items are counted while they are converted, and the head is written at the closing bracket.
+// The head for 24 items or more is longer than one byte, so the items are moved to make room for it. Every function runs
+// in time proportional to its input, except for these moves: a byte is moved at most once for each list or map around it
+// that has 24 items or more.
+//
+// Text is converted with a stack of the start and the item count of each open list and map, and bytes are read with a
+// stack of the items left in each, both up to VALUE_DEPTH.
 
 #include "portals_json.h"
 #include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { READ_DEPTH = 128, VALUE_DEPTH = 64 }; // how deep text is read, and how deep a value is converted
-enum { CBOR_NULL = 0xf6 };                   // CBOR null, which marks a part that cannot be read
+// How deep text is read, and how deep a value is converted. A frame as text has 3 levels around a payload. Text is read
+// deeper than a value is converted, so a payload from a side with a higher limit fails only its call: the frame is read,
+// and the payload in it becomes the byte FF.
+enum { READ_DEPTH = PORTAL_JSON_DEPTH > 512 ? 2 * PORTAL_JSON_DEPTH : 1024, VALUE_DEPTH = PORTAL_JSON_DEPTH };
+typedef char portal_json_depth[PORTAL_JSON_DEPTH >= 2 && PORTAL_JSON_DEPTH <= 16384 ? 1 : -1];
+enum { CBOR_NULL = 0xf6, NO_VALUE = 0xff };   // CBOR null marks a part that cannot be read, and FF a payload that cannot be converted
+enum { OTHER_VERSION = 9 };                   // the first item of a frame of another version: the core reads any number except 0 and 3 as one
 
 // `double` must be IEEE 754 binary64, and `float` binary32: otherwise this line fails to compile.
 typedef char binary64[sizeof(double) == 8 && sizeof(float) == 4 && DBL_MANT_DIG == 53 && FLT_MANT_DIG == 24 ? 1 : -1];
@@ -191,7 +211,7 @@ static const uint8_t *key_end(const uint8_t *at, const uint8_t *end) {
 // Returns whether the text is one JSON value, optionally surrounded by whitespace, nested at most READ_DEPTH levels
 // deep.
 static bool is_json(const uint8_t *at, const uint8_t *end) {
-  uint8_t objects[READ_DEPTH / 8] = { 0 }; // bit d is set when the array or object at depth d is an object
+  uint8_t objects[(READ_DEPTH + 7) / 8] = { 0 }; // bit d is set when the array or object at depth d is an object
   size_t depth = 0;
   for (at = skip_whitespace(at, end);;) {
     if (at == end) return false; // a value must start here
@@ -399,21 +419,40 @@ static void string_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
   text_in(w, at, end);
 }
 
-// Writes the value at `at` as CBOR, one token after another. Returns false if it cannot be converted: arrays and
-// objects nested deeper than VALUE_DEPTH, or a number too large for a 64-bit float.
+// Writes the head of a list or a map whose items are already written. `start` is the position of the byte that was
+// reserved for the head, and the items follow it. If the head is longer than that byte, the items are moved.
+static void head_before_items(portal_writer *w, size_t start, unsigned major, size_t count) {
+  uint8_t bytes[9];
+  portal_writer h = { bytes, sizeof bytes, 0 };
+  head(&h, major, count);
+  size_t size = h.length, items = w->length - start - 1;
+  put(w, bytes, size - 1); // extends the result by the bytes that were not reserved
+  if (w->length > w->capacity) return;
+  if (size > 1) memmove(w->bytes + start + size, w->bytes + start + 1, items);
+  memcpy(w->bytes + start, bytes, size);
+}
+
+// Writes the value at `at` as CBOR, one token after another, and the head of a list or a map after its items. Returns
+// false if it cannot be converted: arrays and objects nested deeper than VALUE_DEPTH, or a number too large for a 64-bit
+// float.
 static bool value_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
-  size_t depth = 0;
+  size_t starts[VALUE_DEPTH], counts[VALUE_DEPTH], depth = 0; // for each open list and map
   do {
     at = skip_whitespace(at, end);
     if (at >= end) return false;
     uint8_t c = *at;
     if (c == '[' || c == '{') {
-      if (depth++ == VALUE_DEPTH) return false;
-      head(w, c == '[' ? PORTAL_LIST : PORTAL_MAP, count_items(at, end));
-      at++;
+      if (depth == VALUE_DEPTH) return false;
+      at = skip_whitespace(at + 1, end);
+      starts[depth] = w->length;
+      counts[depth++] = at < end && *at != ']' && *at != '}'; // the first item, and each comma adds one more
+      put(w, (const uint8_t[]){ 0 }, 1);                      // the byte reserved for the head
     } else if (c == ']' || c == '}') {
       depth--, at++;
-    } else if (c == ',' || c == ':') {
+      head_before_items(w, starts[depth], c == ']' ? PORTAL_LIST : PORTAL_MAP, counts[depth]);
+    } else if (c == ',') {
+      counts[depth - 1]++, at++;
+    } else if (c == ':') {
       at++;
     } else if (c == '"') {
       string_in(w, at, end);
@@ -487,15 +526,13 @@ static void message_in(portal_writer *w, const uint8_t *at, const uint8_t *end) 
   else put_null(w);
 }
 
-// Writes the value at `at` wrapped in a byte string, or null if it cannot be converted.
+// Writes the value at `at` wrapped in a byte string, or NO_VALUE in one if it cannot be converted.
 static void payload_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
   portal_writer size = { NULL, 0, 0 };
-  if (!value_in(&size, at, end)) {
-    put_null(w);
-    return;
-  }
-  head(w, PORTAL_BYTES, size.length);
-  value_in(w, at, end);
+  bool converts = value_in(&size, at, end);
+  head(w, PORTAL_BYTES, converts ? size.length : 1);
+  if (converts) value_in(w, at, end);
+  else put(w, (const uint8_t[]){ NO_VALUE }, 1);
 }
 
 // Writes one entry of a queue, before it is wrapped. The first part that cannot be read becomes null, and ends its
@@ -519,7 +556,7 @@ static void entry_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
     return;
   }
   if (call) { // [index, name, payload?]: a call carries no error
-    head(w, PORTAL_LIST, 2 + (payload || error));
+    head(w, PORTAL_LIST, payload || error ? 3 : 2);
     head(w, PORTAL_UINT, index);
     string_in(w, call, end);
     if (error) put_null(w);
@@ -527,7 +564,7 @@ static void entry_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
     return;
   }
   uint32_t code = error && !payload ? code_of(error, end, &message) : 0;
-  head(w, PORTAL_LIST, error && !code ? 3 : 3 + (payload || message)); // [index, reply, code, body?]
+  head(w, PORTAL_LIST, (error && !code) || !(payload || message) ? 3 : 4); // [index, reply, code, body?]
   head(w, PORTAL_UINT, index);
   head(w, PORTAL_UINT, reply);
   if (error && !code) { // both payload and error, or an error that cannot be read
@@ -539,24 +576,34 @@ static void entry_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
   else if (payload) payload_in(w, payload, end);
 }
 
+// Writes the start of a frame, which is a list of this many items: [which, from, to, ...].
+static void start_in(portal_writer *w, uint32_t items, uint32_t which, const portal_bytes ids[2]) {
+  head(w, PORTAL_LIST, items);
+  head(w, PORTAL_UINT, which);
+  for (size_t i = 0; i < 2; i++) {
+    head(w, PORTAL_TEXT, ids[i].length);
+    put(w, ids[i].at, ids[i].length);
+  }
+}
+
 bool portal_json_to_frame(portal_bytes text, portal_writer *frame) {
-  static const char *const keys[] = { "from", "to", "sync", "queue", "error" };
-  const uint8_t *at = text.at, *end = at ? at + text.length : NULL, *found[5], *message = NULL;
+  static const char *const keys[] = { "from", "to", "sync", "queue", "error", "v" };
+  const uint8_t *at = text.at, *end = at ? at + text.length : NULL, *found[6], *message = NULL;
   uint8_t from[36], to[36];
   if (!at || !is_json(at, end) || *(at = skip_whitespace(at, end)) != '{') return false;
-  find_members(at, end, keys, 5, found);
+  find_members(at, end, keys, 6, found);
   portal_bytes ids[2] = { { from, found[0] ? decode_string(found[0], end, from, sizeof from) : 0 },
                           { to, found[1] ? decode_string(found[1], end, to, sizeof to) : 0 } };
-  if (!portal_is_id(ids[0]) || !portal_is_id(ids[1]) || !found[3] == !found[4]) return false; // rule 13
+  if (!portal_is_id(ids[0]) || !portal_is_id(ids[1])) return false; // rule 13
+  if (found[5]) { // the key `v`: nothing else in a frame of another version is read (rule 20)
+    start_in(frame, 3, OTHER_VERSION, ids);
+    return true;
+  }
   const uint8_t *sync = found[2], *queue = found[3], *error = found[4];
+  if (!queue == !error) return false; // rule 13
   uint32_t code = error ? code_of(error, end, &message) : 0, number = 0;
   bool synced = !error && read_uint32(sync, end, &number);
-  head(frame, PORTAL_LIST, error ? (code ? 4 + (message != NULL) : 4) : synced ? 5 : 4);
-  head(frame, PORTAL_UINT, error ? 3 : 0);
-  for (size_t i = 0; i < 2; i++) {
-    head(frame, PORTAL_TEXT, ids[i].length);
-    put(frame, ids[i].at, ids[i].length);
-  }
+  start_in(frame, error ? (code ? 4 + (message != NULL) : 4) : synced ? 5 : 4, error ? 3 : 0, ids);
   if (error) { // [3, from, to, code, message?]: an error that cannot be read still ends the connection
     if (!code) put_null(frame);
     else head(frame, PORTAL_UINT, code);
@@ -709,14 +756,14 @@ static bool item(portal_reader *r, unsigned *major, unsigned *info, uint64_t *nu
 // Writes a CBOR value as JSON text, one item after another. Returns false if it has no JSON form.
 static bool value_out(portal_writer *w, portal_bytes value) {
   size_t items_left[VALUE_DEPTH], depth = 0; // for each open list and map, where a map counts keys and values
-  uint64_t maps = 0;                         // bit d is set when the list or map at depth d is a map
+  uint8_t maps[(VALUE_DEPTH + 7) / 8] = { 0 }; // bit d is set when the list or map at depth d is a map
   portal_reader r = portal_reader_of(value);
   if (!value.length) return false;
   for (;;) {
     unsigned major, info;
     uint64_t number;
     double real;
-    bool key = depth && maps >> (depth - 1) & 1 && items_left[depth - 1] % 2 == 0;
+    bool key = depth && maps[(depth - 1) / 8] >> (depth - 1) % 8 & 1 && items_left[depth - 1] % 2 == 0;
     if (!item(&r, &major, &info, &number) || (key && major != PORTAL_TEXT)) return false;
     size_t remaining = (size_t)(r.end - r.at), items = major == PORTAL_MAP ? 2 : 1;
     if (major == PORTAL_UINT || major == PORTAL_NEGATIVE) {
@@ -724,7 +771,7 @@ static bool value_out(portal_writer *w, portal_bytes value) {
       digits_out(w, number, major == PORTAL_NEGATIVE);
     } else if (major == PORTAL_BYTES || major == PORTAL_TEXT) {
       portal_bytes bytes = { r.at, number <= remaining ? (size_t)number : 0 };
-      if (number > remaining || (major == PORTAL_TEXT && !string_out(w, bytes))) return false;
+      if (number > remaining || (major == PORTAL_TEXT ? !string_out(w, bytes) : depth == VALUE_DEPTH)) return false; // a byte string is one more array
       for (size_t i = 0; major == PORTAL_BYTES && i < bytes.length; i++) {
         put(w, i ? "," : "[", 1);
         digits_out(w, bytes.at[i], false);
@@ -736,7 +783,8 @@ static bool value_out(portal_writer *w, portal_bytes value) {
       put(w, major == PORTAL_LIST ? "[" : "{", 1);
       if (number) {
         items_left[depth] = (size_t)number * items;
-        maps = major == PORTAL_MAP ? maps | (uint64_t)1 << depth : maps & ~((uint64_t)1 << depth);
+        if (major == PORTAL_MAP) maps[depth / 8] = (uint8_t)(maps[depth / 8] | 1u << depth % 8);
+        else maps[depth / 8] = (uint8_t)(maps[depth / 8] & ~(1u << depth % 8));
         depth++;
         continue;
       }
@@ -750,7 +798,7 @@ static bool value_out(portal_writer *w, portal_bytes value) {
       return false; // a tag, undefined, or another simple value
     }
     for (; depth; depth--) { // the item is complete, and so is each list and map that it completes
-      bool map = maps >> (depth - 1) & 1;
+      bool map = maps[(depth - 1) / 8] >> (depth - 1) % 8 & 1;
       if (--items_left[depth - 1]) {
         put(w, map && items_left[depth - 1] % 2 ? ":" : ",", 1);
         break;
@@ -791,7 +839,7 @@ bool portal_frame_to_json(portal_bytes frame, portal_writer *text) {
     return true;
   }
   uint32_t count = piece.count, entries = 0;
-  if (!piece.whole) return false;
+  if (!piece.whole) return false; // also a frame of another version
   put_text(text, ",\"sync\":");
   digits_out(text, piece.sync, false);
   put_text(text, ",\"queue\":[");

@@ -3,8 +3,8 @@
 
 // Tests the stream ether of ether-stream.h: a host and a visitor, each a core over a stream ether, connected by
 // a pipe in memory whose bytes the test can hold back, release a byte at a time, add to, and close. Each side
-// runs the loop of ether.h, ether_step, and where a test counts polls, the test polls one side itself. Each test
-// prints one line. It exits with 1 if any test fails.
+// runs the loop of ether.h, ether_step, and where a test counts polls, the test polls one side itself. The clock is
+// this program's own. Each test prints one line. It exits with 1 if any test fails.
 #include "ether-stream.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -38,6 +38,8 @@ struct end {
 };
 
 static end host_end, visitor_end;
+// The clock, in milliseconds. It moves on only in a `get`, while no byte is on its way to either end.
+static uint32_t now;
 
 static void give(end *to, const uint8_t *bytes, size_t length) {
   if (length > sizeof to->bytes - to->count) exit(3); // the test's pipe is too small
@@ -62,6 +64,7 @@ static int get(ether_stream *stream, uint8_t *into, size_t size, int32_t wait_ms
     return -1;
   }
   here->waited += !length && wait_ms > 0;
+  if (!length && !here->other->count) now += (uint32_t)wait_ms;
   memcpy(into, here->bytes, length);
   memmove(here->bytes, here->bytes + length, here->count -= length);
   return (int)length;
@@ -157,8 +160,8 @@ static bool answered(portal_bytes body) {
 // The loop of ether.h: each step runs it once for each side.
 static void steps(int count) {
   while (count-- > 0) {
-    ether_step(host_ether, 1000);
-    ether_step(visitor_ether, 1000);
+    ether_step(host_ether, now, 1000);
+    ether_step(visitor_ether, now, 1000);
   }
 }
 
@@ -191,7 +194,7 @@ int main(void) {
   ether_on_event(visitor_ether, handle);
 
   portal_expose(&host, "lamp", "a lamp", PORTAL_ACTIONS(lamp_actions), NULL);
-  uint32_t visit = portal_enter(&visitor, "lamp", ETHER_STREAM_LINK);
+  uint32_t visit = portal_open(&visitor, "lamp", ETHER_STREAM_LINK);
   bool untouched = !host_end.gets && !host_end.puts && !visitor_end.gets && !visitor_end.puts;
 
   portal_flush(&visitor); // `@enter`, in one piece
@@ -249,7 +252,7 @@ int main(void) {
                host_told.closed_with == PORTAL_GONE && !strcmp(host_told.closed_saying, "the stream closed");
   steps(1);
   ended = ended && visitor_told.closes == visitor_closes + 1 && !host_end.closing && !visitor_end.closing;
-  visit = portal_enter(&visitor, "lamp", ETHER_STREAM_LINK);
+  visit = portal_open(&visitor, "lamp", ETHER_STREAM_LINK);
   portal_flush(&visitor);
   bool again = host_polls(1);
   steps(4);
@@ -272,7 +275,7 @@ int main(void) {
 
   unsigned gets = visitor_end.gets;
   puts = visitor_end.puts;
-  portal_leave(&visitor, visit);
+  portal_close(&visitor, visit);
   bool left = visitor_end.gets == gets && visitor_end.puts == puts + 2; // the ended frame: its length, then its bytes
   closes = host_told.closes;
   steps(2);
@@ -285,7 +288,7 @@ int main(void) {
 
   unsigned reached = host_told.reached;
   visitor_closes = visitor_told.closes;
-  uint32_t late = portal_enter(&visitor, "lamp", ETHER_STREAM_LINK);
+  uint32_t late = portal_open(&visitor, "lamp", ETHER_STREAM_LINK);
   steps(3);
   check(late && host_told.reached > reached && visitor_told.closes == visitor_closes + 1 && visitor_told.closed_with == PORTAL_GONE,
         "on such an ether a frame for a name that was taken back still reaches the core, which answers it with the ended frame "

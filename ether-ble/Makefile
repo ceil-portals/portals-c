@@ -1,7 +1,9 @@
 # The Bluetooth LE ether in C: its three tests, the fixture, and its size on a small processor.
 #
 #   make test     builds the three tests under the sanitizers, and runs them: packets and the fixture,
-#                 the ether end to end over a fake stack, and the Zephyr port against stubs
+#                 the ether end to end over a fake stack, and the Zephyr port against stubs. Then the fuzz test of
+#                 ether_ble_join
+#   make fuzz     runs a libFuzzer program for ether_ble_join. ../core/tests/fuzz.mk describes it, and the fuzz test
 #   make fixture  rewrites conformance/packets.json from the test cases of the first test
 #   make size     code size and RAM of the BLE ether on a Cortex-M33 (needs a clang with ARM targets)
 #   make clean
@@ -22,6 +24,7 @@ test: $(BUILD)/packets $(BUILD)/ends $(BUILD)/port
 	@$(BUILD)/packets conformance/packets.json
 	@$(BUILD)/ends
 	@$(BUILD)/port
+	@$(FUZZ_TEST)
 
 fixture: $(BUILD)/packets
 	@$(BUILD)/packets json > $(BUILD)/packets.json
@@ -65,3 +68,8 @@ clean:
 	  $(BUILD)/port $(BUILD)/port.dSYM $(BUILD)/ether-ble.o $(BUILD)/one-ether-ble.o
 
 .PHONY: test fixture size clean
+
+# The fuzz test of ether_ble_join.
+READ = src/ether-ble.c $(ETHER) $(CORE)
+READERS = ether_ble_join
+include $(C)/tests/fuzz.mk

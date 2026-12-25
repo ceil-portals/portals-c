@@ -11,6 +11,7 @@
 //
 //   A connection frame         [0, from, to, sync, [entry, ...]]
 //   The connection has ended   [3, from, to, code, message?]
+//   A frame of another version [any other number, from, to, ...]
 //
 //   An entry that calls        [index, name, payload?]
 //   An entry that replies      [index, reply, code, body?]
@@ -27,8 +28,9 @@
 //   - A call's second item is a text string and a reply's is a number. That is how the two are told
 //     apart.
 //   - Items after the ones listed here are ignored, in a frame and in an entry.
-//   - A frame that is not a list starting with 0 or 3, with a `from` and a `to` that are valid ids,
-//     produces no piece.
+//   - Nothing after the ids of a frame of another version is read.
+//   - Bytes that are not a list starting with an unsigned integer, with a `from` and a `to` that are valid
+//     ids, produce no piece.
 //
 // How a connection begins. The visitor makes its own id, and the host counts from a random index:
 //
@@ -39,21 +41,22 @@
 //
 // THE PIECES
 //
-// When unpacking, the head produces PORTAL_PIECE_HEAD or PORTAL_PIECE_ENDED, and leaves the reader on the
-// entries only, so that items after them are never read as entries. Each entry produces PORTAL_PIECE_CALL or
-// PORTAL_PIECE_REPLY, read over the head's piece. An entry whose index can be read produces a piece with that
-// index, however broken the rest of it is.
+// When unpacking, the head produces PORTAL_PIECE_HEAD, PORTAL_PIECE_ENDED or PORTAL_PIECE_OTHER_VERSION, with the
+// number of entries in its `count`. Each entry produces PORTAL_PIECE_CALL or PORTAL_PIECE_REPLY, read over the head's
+// piece, and leaves in `count` the number of entries after it. So items after the entries are never read as entries, and
+// an entry that the bytes of the frame do not contain is an entry that cannot be read. An entry whose index can be read
+// produces a piece with that index, however broken the rest of it is.
 // When packing, an entry of this side is packed bare, and PORTAL_PIECE_PACKED wraps it as it joins a frame. The
 // list of entries states its length in its head, so PORTAL_PIECE_FOOT adds nothing.
 
 #include "portals.h"
 
-enum { CONNECTION = 0, ENDED = 3 }; // the kind of frame, given by its first item
+enum { CONNECTION = 0, ENDED = 3 }; // a frame's first item states its kind. Any other number is that of another version
 
-// In this layout, 36 and 10 bytes are the smallest frame and queue with which a core can accept one visitor
-// under a name of one byte, when the visitor's id is 16 bytes, like the ids this library makes.
-// This line fails to compile below them.
-typedef char smallest[PORTAL_FRAME_SIZE >= 36 && PORTAL_QUEUE_SIZE >= 10 ? 1 : -1];
+// In this layout, 36 bytes are the smallest frame with which a core can accept one visitor under a name of one
+// byte, when the visitor's id is 16 bytes, like the ids this library makes, and 14 bytes are the smallest queue
+// that holds every reply with no body. This line fails to compile below them.
+typedef char smallest[PORTAL_FRAME_SIZE >= 36 && PORTAL_QUEUE_SIZE >= 14 ? 1 : -1];
 
 // ───────────────────────────────── values ────────────────────────────────────
 
@@ -132,37 +135,42 @@ portal_bytes portal_written(const portal_writer *w) {
 
 bool portal_cbor_unpack(portal_reader *r, portal_piece *p, portals_core *core) {
   (void)core;
-  if (!p->kind) { // [0, from, to, sync, [entry, ...]] or [3, from, to, code, message?]
+  if (!p->kind) { // [0, from, to, sync, [entry, ...]], [3, from, to, code, message?] or [any other number, from, to, ...]
     uint32_t items = portal_read(r, PORTAL_LIST), which = portal_read(r, PORTAL_UINT);
     p->from = portal_read_bytes(r, PORTAL_TEXT);
     p->to = portal_read_bytes(r, PORTAL_TEXT);
-    if (!r->at || items < 3 || (which != CONNECTION && which != ENDED) || !portal_is_id(p->from) || !portal_is_id(p->to)) return false;
+    if (!r->at || items < 3 || !portal_is_id(p->from) || !portal_is_id(p->to)) return false;
+    if (which != CONNECTION && which != ENDED) {
+      p->kind = PORTAL_PIECE_OTHER_VERSION;
+      p->whole = false; // nothing after the ids is read
+      p->count = 0;     // no entry follows
+      return true;
+    }
     if (which == ENDED) {
       p->kind = PORTAL_PIECE_ENDED;
       p->code = items > 3 ? portal_read(r, PORTAL_UINT) : 0;
       p->body = items > 4 ? portal_read_bytes(r, PORTAL_TEXT) : PORTAL_NONE;
       p->whole = r->at != NULL;
-      r->end = r->at; // no entry follows
+      p->count = 0; // no entry follows
       return true;
     }
     p->kind = PORTAL_PIECE_HEAD;
     p->sync = portal_read(r, PORTAL_UINT);
     p->count = portal_read(r, PORTAL_LIST);
     p->whole = r->at && items > 4;
-    portal_reader entries = *r; // the reader ends where the entries end, if that can be determined
-    for (uint32_t i = 0; i < p->count && entries.at; i++) portal_read_bytes(&entries, PORTAL_BYTES);
-    if (entries.at) r->end = entries.at;
     return true;
   }
-  if (r->at == r->end) return false;
+  if (!r->at || !p->count) return false; // no entry is left, or the bytes cannot be read any further
+  p->count--;
   portal_reader e = portal_reader_of(portal_read_bytes(r, PORTAL_BYTES));
   uint32_t items = portal_read(&e, PORTAL_LIST);
-  p->index = portal_read(&e, PORTAL_UINT);
+  p->index = items ? portal_read(&e, PORTAL_UINT) : 0;
+  if (items < 2) fail(&e); // bytes after the last item of the list are not part of the entry
   bool calls = e.at && e.at < e.end && *e.at >> 5 == PORTAL_TEXT;
   p->kind = calls ? PORTAL_PIECE_CALL : PORTAL_PIECE_REPLY;
   p->name = calls ? portal_read_bytes(&e, PORTAL_TEXT) : PORTAL_NONE;
   p->reply = calls ? 0 : portal_read(&e, PORTAL_UINT);
-  p->code = calls ? 0 : portal_read(&e, PORTAL_UINT);
+  p->code = calls ? 0 : items > 2 ? portal_read(&e, PORTAL_UINT) : fail(&e);
   p->body = items > (calls ? 2u : 3u) ? portal_read_bytes(&e, calls || !p->code ? PORTAL_BYTES : PORTAL_TEXT) : PORTAL_NONE;
   p->whole = e.at != NULL;
   return true;

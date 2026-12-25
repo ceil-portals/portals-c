@@ -33,10 +33,9 @@
 //   a readable `index`, with both `call` and `reply`, with neither, with    <[index, null]>
 //     a `call` that is not a non-empty string, or with a `reply` that
 //     cannot be read
-//   a call that also has `error`, or whose payload cannot be converted      <[index, name, null]>
+//   a call that also has `error`                                            <[index, name, null]>
 //   a reply with both `payload` and `error`, an `error` that is not an      <[index, reply, null]>
 //     object, or a `code` that is missing or not a string
-//   a reply whose payload cannot be converted                               <[index, reply, 0, null]>
 //   a reply with a readable code, and a `message` that is not a string      <[index, reply, code, null]>
 //   the ended frame: an `error` that is not an object, or a `code` that     [3, from, to, null]
 //     is missing or not a string
@@ -52,6 +51,13 @@
 // when its code cannot be read, and with its code and no message when only its message cannot be read. Truncating a
 // list instead would not work: [2, "read"], for a call that also carries an error, reads as a whole call.
 //
+// A PAYLOAD THAT CANNOT BE CONVERTED
+//
+// A payload that is nested too deep, or that holds a number too large for a 64-bit float, is not such a part: the core
+// does not read payloads, so it can accept the entry. The payload becomes the byte FF: <[index, name, <ff>]>, or
+// <[index, reply, 0, <ff>]>. In CBOR, FF ends an item of indefinite length. It is not a value, so every reader fails on
+// it, and the connection stays open.
+//
 // HOW IT READS
 //
 // Text is first checked as JSON in one pass, which keeps a bit per open array or object, up to READ_DEPTH. Then it is
@@ -66,7 +72,7 @@
 #include <stdlib.h>
 
 enum { READ_DEPTH = 128, VALUE_DEPTH = 64 }; // how deep text is read, and how deep a value is converted
-enum { CBOR_NULL = 0xf6 };                   // CBOR null, which marks a part that cannot be read
+enum { CBOR_NULL = 0xf6, NO_VALUE = 0xff };   // CBOR null marks a part that cannot be read, and FF a payload that cannot be converted
 
 // `double` must be IEEE 754 binary64, and `float` binary32: otherwise this line fails to compile.
 typedef char binary64[sizeof(double) == 8 && sizeof(float) == 4 && DBL_MANT_DIG == 53 && FLT_MANT_DIG == 24 ? 1 : -1];
@@ -487,15 +493,13 @@ static void message_in(portal_writer *w, const uint8_t *at, const uint8_t *end) 
   else put_null(w);
 }
 
-// Writes the value at `at` wrapped in a byte string, or null if it cannot be converted.
+// Writes the value at `at` wrapped in a byte string, or NO_VALUE in one if it cannot be converted.
 static void payload_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
   portal_writer size = { NULL, 0, 0 };
-  if (!value_in(&size, at, end)) {
-    put_null(w);
-    return;
-  }
-  head(w, PORTAL_BYTES, size.length);
-  value_in(w, at, end);
+  bool converts = value_in(&size, at, end);
+  head(w, PORTAL_BYTES, converts ? size.length : 1);
+  if (converts) value_in(w, at, end);
+  else put(w, (const uint8_t[]){ NO_VALUE }, 1);
 }
 
 // Writes one entry of a queue, before it is wrapped. The first part that cannot be read becomes null, and ends its
@@ -724,7 +728,7 @@ static bool value_out(portal_writer *w, portal_bytes value) {
       digits_out(w, number, major == PORTAL_NEGATIVE);
     } else if (major == PORTAL_BYTES || major == PORTAL_TEXT) {
       portal_bytes bytes = { r.at, number <= remaining ? (size_t)number : 0 };
-      if (number > remaining || (major == PORTAL_TEXT && !string_out(w, bytes))) return false;
+      if (number > remaining || (major == PORTAL_TEXT ? !string_out(w, bytes) : depth == VALUE_DEPTH)) return false; // a byte string is one more array
       for (size_t i = 0; major == PORTAL_BYTES && i < bytes.length; i++) {
         put(w, i ? "," : "[", 1);
         digits_out(w, bytes.at[i], false);

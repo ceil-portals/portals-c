@@ -13,11 +13,12 @@ static ether *device_ether; // the device's BLE ether, set up first in main
 
 static bool device_moves(void) {
   if (!to_device.count) return false;
-  ether_step(device_ether, 1000);
+  ether_step(device_ether, now, 1000);
   return true;
 }
 static void device_rests(void) {
-  ether_step(device_ether, 1000);
+  now += 1000;
+  ether_step(device_ether, now, 1000);
 }
 
 // The Bluetooth connection of a link ends: its packets in the air are lost, and each side's stack reports it.
@@ -52,7 +53,7 @@ static bool unheard(void) {
   uint32_t visit = enter(0, 1);
   bool right = visit && !settle(3) && entering[0] == visit && device_side.sent == sent && !to_device.count && none_on(1) &&
                no_place() && !device_ble.listened;
-  portal_leave(&visitor, visit);
+  portal_close(&visitor, visit);
   entering[0] = 0;
   settle(0);
   return right && device_side.sent == sent && no_place();
@@ -76,7 +77,7 @@ int main(void) {
       device_side.room = rooms[d];
       visitor_side.room = rooms[v];
       uint32_t visit = visit_and_call(1, sizes, 7);
-      portal_leave(&visitor, visit);
+      portal_close(&visitor, visit);
       bool left = settle(400) && closes == closed + 1 && closed_with == PORTAL_GONE;
       check(visit && left, "rooms %zu and %zu: entering, @describe, hello, echo of 0, 1, 18, 19, 20, 200 and 400 bytes, and leaving",
             rooms[d], rooms[v]);
@@ -107,14 +108,14 @@ int main(void) {
   unsigned sent = visitor_side.sent;
   visitor_side.fail = 2;
   ask(0, visit, "echo", some(0, 100)); // 8 packets at room 20
-  ether_step(visitor_ether, 1000);
+  ether_step(visitor_ether, now, 1000);
   bool cut_short = visitor_side.sent == sent + 2 && to_device.count == 1;
   bool again = settle(400) && answered(0, PORTAL_OK, some(0, 100));
   sent = device_side.sent;
   device_side.fail = 2;
   ask(0, visit, "echo", some(1, 100));
-  ether_step(visitor_ether, 1000);
-  while (device_moves()) continue;
+  ether_step(visitor_ether, now, 1000);
+  device_reads();
   cut_short = cut_short && device_side.sent == sent + 2 && to_visitor.count == 1;
   again = again && settle(400) && answered(0, PORTAL_OK, some(1, 100));
   check(visit && cut_short && again, "`send` answering false at the second packet of a frame, on each side: nothing more of the frame is sent, "
@@ -123,7 +124,7 @@ int main(void) {
   visitor_side.room = 4; // 3 bytes of the frame per packet: 384 bytes at most
   sent = visitor_side.sent;
   ask(0, visit, "echo", some(0, 400));
-  ether_step(visitor_ether, 1000);
+  ether_step(visitor_ether, now, 1000);
   bool none_left = visitor_side.sent == sent;
   visitor_side.room = 20;
   check(none_left && settle(400) && answered(0, PORTAL_OK, some(0, 400)),
@@ -133,7 +134,7 @@ int main(void) {
   ask(0, visit, "echo", some(0, 600)); // a frame of about 650 bytes, where the device accepts 512
   bool dropped = !settle(5) && served == before && !calls[0].replies;
   calls[0].index = 0;
-  portal_leave(&visitor, visit);
+  portal_close(&visitor, visit);
   settle(400);
   check(dropped && visit_and_call(1, one_byte, 1),
         "a frame longer than the device takes: dropped, and the call is not served; after that visitor left, a new visit is answered");
@@ -160,7 +161,7 @@ int main(void) {
 
   visit = visit_and_call(1, NULL, 0);
   ask(0, visit, "echo", some(0, 100)); // 8 packets at room 20
-  ether_step(visitor_ether, 1000);
+  ether_step(visitor_ether, now, 1000);
   for (int i = 0; i < 3; i++) device_moves(); // three of them arrive
   rest = to_device;
   calls[0].index = 0;
@@ -168,7 +169,7 @@ int main(void) {
   before = served;
   sent = device_side.sent;
   to_device = rest; // the rest of that frame, on the same link, connected again
-  while (device_moves()) continue;
+  device_reads();
   check(visit && served == before && device_side.sent == sent && visit_and_call(1, one_byte, 1),
         "a frame half joined when the link ended does not join with what comes next on that link; a new visit there is answered");
   hang_up(1);
@@ -204,6 +205,67 @@ int main(void) {
   hang_up(2);
   clear(&to_device, 3);
 
+  device_side.who[1] = 7;
+  device_side.who[2] = 8;
+  bool told_who = visit_and_call(2, one_byte, 1) && last_open.who == 8;
+  visit = visit_and_call(1, one_byte, 1);
+  check(told_who && visit && last_open.who == 7,
+        "the sender that the stack reports for a packet is the one that the core gets with the frame: 8 on link 2, and 7 on link 1");
+  hang_up(2);
+
+  // The visitor's next frame arrives on link 2 instead of link 1: from 8, and in the second round from nobody that the
+  // stack identified.
+  bool own_only = true;
+  for (size_t i = 0; i < 2; i++) {
+    device_side.who[2] = i ? 0 : 8;
+    ask(0, visit, "echo", some(0, 100));
+    ether_step(visitor_ether, now, 1000);
+    own_only = own_only && to_device.count;
+    for (size_t at = 0; at < to_device.count; at++) to_device.packets[at].link = 2;
+    before = served;
+    sent = device_side.sent;
+    device_reads();
+    own_only = own_only && served == before && device_side.sent == sent;
+    portal_call(&device, last_open.ref.connection, "@describe", PORTAL_NONE);
+    device_rests(); // the host's next frame for the connection
+    own_only = own_only && to_visitor.count;
+    for (size_t at = 0; at < to_visitor.count; at++) own_only = own_only && to_visitor.packets[at].link == 1;
+    own_only = settle(400) && answered(0, PORTAL_OK, some(0, 100)) && served == before + 1 && own_only;
+  }
+  calls[0].index = 0;
+  check(own_only, "a frame of the visit of 7 that arrives on link 2, from 8 or from nobody identified: dropped, the host still sends to "
+                  "link 1, and a call from there is answered");
+  hang_up(1);
+  hang_up(2);
+
+  // The frame that calls `@enter`, in packets of 8 bytes. In each round, a different packet has another sender.
+  visitor_side.room = 8;
+  bool dropped_mixed = true;
+  size_t packets = 1;
+  for (size_t other = 0; other < packets; other++) {
+    enter(0, 1);
+    ether_step(visitor_ether, now, 1000);
+    packets = to_device.count;
+    sent = device_side.sent;
+    for (size_t i = 0; i < packets; i++) {
+      device_side.who[1] = i == other ? 8 : 7;
+      device_moves();
+    }
+    dropped_mixed = dropped_mixed && none_on(1) && device_side.sent == sent;
+    device_side.who[1] = 7;
+    for (int seconds = 0; seconds < 2 && !to_device.count; seconds++) { // until the frame is resent, once
+      now += 1000;
+      ether_step(visitor_ether, now, 1000);
+    }
+    device_reads();
+    dropped_mixed = dropped_mixed && !none_on(1) && settle(0);
+    hang_up(1);
+  }
+  visitor_side.room = 20;
+  device_side.who[1] = 0;
+  check(packets > 2 && dropped_mixed,
+        "a frame of %zu packets, with another sender for any one of them: dropped, and the next whole frame on the link is answered", packets);
+
   portal_expose(&device, "fan", "a fan", PORTAL_ACTIONS(lamp_actions), NULL);
   bool counted = device_ble.listened == 2;
   portal_unexpose(&device, "fan");
@@ -213,7 +275,7 @@ int main(void) {
 
   visit = visit_and_call(1, NULL, 0);
   ask(0, visit, "echo", some(0, 100)); // 8 packets at room 20
-  ether_step(visitor_ether, 1000);
+  ether_step(visitor_ether, now, 1000);
   for (int i = 0; i < 3; i++) device_moves(); // three of them arrive
   rest = to_device;
   clear(&to_device, 1);
@@ -222,7 +284,7 @@ int main(void) {
   before = served;
   sent = device_side.sent;
   to_device = rest; // the rest of that frame
-  while (device_moves()) continue;
+  device_reads();
   calls[0].index = 0;
   check(visit && served == before && device_side.sent == sent,
         "a frame half joined when nothing was listened for any more is forgotten: what comes next on that link does not join it");

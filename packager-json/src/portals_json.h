@@ -62,6 +62,8 @@ extern "C" {
 // read: each such part is written, at the same position, as bytes that the core cannot read, so the core decides what
 // the paradigm's rules require for it. An unknown key in a frame, an entry or an error is ignored, and a code that is
 // not one of the five codes is read as failed.
+// A payload that cannot be converted is not such a part. The core accepts its entry, and the payload is the one byte FF,
+// which is not a CBOR value: every function that reads a value fails on it, and the connection stays open.
 bool portal_json_to_frame(portal_bytes text, portal_writer *frame);
 
 // Packs a frame that the core built, as JSON text. Returns false if the bytes are not a frame, as determined by

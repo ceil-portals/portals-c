@@ -1,10 +1,10 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// What the tests share: the envs "lamp" and "freezer", their schemas, and a short notation for values. Each test
+// What the tests share: the spaces "lamp" and "freezer", their schemas, and a short notation for values. Each test
 // is a separate program that includes this once.
-#define PORTAL_ENV_SHORT_NAMES
-#include "portals_env.h"
+#define PORTAL_SPACE_SHORT_NAMES
+#include "portals_space.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -19,19 +19,19 @@ static int32_t hue = 30;
 static bool check_hue(int32_t degrees) { return degrees >= 0 && degrees <= 359; }
 
 // Turns the hue by a number of degrees, which must not be negative, and returns the new hue.
-static portal_env_value spin(const portal_env_value *takes) {
-  if (takes->number < 0) return portal_env_error(.reason = "it takes a whole number of degrees");
-  hue = (hue + takes->number % 360) % 360;
-  return portal_env_number(hue);
+static portal_space_value spin(const portal_space_value *inputs) {
+  if (inputs->number < 0) return portal_space_error(.reason = "the degrees must not be negative");
+  hue = (hue + inputs->number % 360) % 360;
+  return portal_space_number(hue);
 }
 
-PORTAL_ENV(lamp,
+PORTAL_SPACE(lamp,
     BOOLEAN(.key = "on", .at = &on, .writable = true),
     STRING(.key = "model", .value = "A19"),
-    OBJECT(.key = "color", ROWS(NUMBER(.key = "hue", .unit = "°", .at = &hue, .writable = true, .set = check_hue),
-                                FUNCTION(.key = "spin", .description = "turns the hue", .call = spin,
-                                         .input = NUMBER(.unit = "°", .description = "the degrees to turn by"),
-                                         .output = NUMBER(.unit = "°")))));
+    OBJECT(.key = "color", PROPERTIES(NUMBER(.key = "hue", .unit = "°", .at = &hue, .writable = true, .set = check_hue),
+                                      FUNCTION(.key = "spin", .description = "turns the hue", .call = spin,
+                                               .input = NUMBER(.unit = "°", .description = "the degrees to turn by"),
+                                               .output = NUMBER(.unit = "°")))));
 
 // Its schema, 319 bytes, in the short notation.
 static const char schema[] = "{'type': 'object', 'children': [{'key': 'on', 'type': 'boolean', 'meta': {'writable': true}}, "
@@ -41,31 +41,31 @@ static const char schema[] = "{'type': 'object', 'children': [{'key': 'on', 'typ
                              "'input': {'type': 'number', 'meta': {'description': 'the degrees to turn by', 'unit': '°'}}, "
                              "'output': {'type': 'number', 'meta': {'unit': '°'}}}}]}]}";
 
-// ── the freezer: a negative number, a string that is set, a function that takes an object, one that takes nothing ──
+// ── the freezer: a negative number, a string that is set, a function whose input is an object, one with no input ──
 
 static int32_t temperature = -18;
 static char label[8] = "peas"; // at most 7 bytes, and the terminating zero
 
 // Sets the temperature and the label together, and returns the temperature.
-static portal_env_value stock(const portal_env_value *takes) {
-  if (takes[1].length >= sizeof label) return portal_env_error(.reason = "the label is too long");
-  memcpy(label, takes[1].string, takes[1].length);
-  label[takes[1].length] = 0;
-  temperature = takes[0].number;
-  return takes[0];
+static portal_space_value stock(const portal_space_value *inputs) {
+  if (inputs[1].length >= sizeof label) return portal_space_error(.reason = "the label is too long");
+  memcpy(label, inputs[1].string, inputs[1].length);
+  label[inputs[1].length] = 0;
+  temperature = inputs[0].number;
+  return inputs[0];
 }
-// Has no input, so it receives nothing, whatever payload arrived.
-static portal_env_value defrost(const portal_env_value *takes) {
-  if (takes) return portal_env_error();
+// Has no input, so `inputs` is NULL, whatever payload arrived.
+static portal_space_value defrost(const portal_space_value *inputs) {
+  if (inputs) return portal_space_error();
   temperature = 4;
-  return portal_env_nothing;
+  return portal_space_none;
 }
 
-PORTAL_ENV(freezer,
+PORTAL_SPACE(freezer,
     NUMBER(.key = "celsius", .unit = "°C", .at = &temperature, .writable = true),
     STRING(.key = "label", .at = label, .size = sizeof label, .writable = true),
     FUNCTION(.key = "stock", .description = "sets the temperature and the label", .call = stock,
-             .input = OBJECT(ROWS(NUMBER(.key = "celsius", .unit = "°C"), STRING(.key = "label"))), .output = NUMBER(.unit = "°C")),
+             .input = OBJECT(PROPERTIES(NUMBER(.key = "celsius", .unit = "°C"), STRING(.key = "label"))), .output = NUMBER(.unit = "°C")),
     FUNCTION(.key = "defrost", .call = defrost));
 
 // Its schema, in the short notation.
@@ -80,7 +80,7 @@ static const char freezer_schema[] = "{'type': 'object', 'children': ["
                                      "{'key': 'defrost', 'type': 'function'}]}";
 
 // ── a short notation for values: [ ] a list, { } a map, 'string', integers such as 5 and -5, true and false ──
-// The tests play the other side with these: they write and read the CBOR themselves.
+// The tests act as the visitor with these: they write and read the CBOR themselves.
 
 static const char *gap(const char *at) {
   while (*at == ' ' || *at == ',' || *at == ':') at++;
@@ -151,7 +151,7 @@ static void show(portal_reader *r) {
   }
 }
 
-// Prints each value in `bytes`, after a space.
+// Prints each value in `bytes`, after a blank.
 static void values(portal_bytes bytes) {
   for (portal_reader r = portal_reader_of(bytes); r.at && r.at != r.end;) {
     printf(" ");

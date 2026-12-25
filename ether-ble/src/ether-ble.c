@@ -76,21 +76,26 @@ void ether_ble_send(ether *e, uint32_t link, const uint8_t *frame, size_t length
 
 bool ether_ble_poll(ether *e, int32_t wait_ms) {
   ether_ble *ble = (ether_ble *)e;
-  uint32_t link;
+  uint32_t link, who;
   const uint8_t *packet;
   size_t size;
-  if (!ble->stack->receive(ble, &link, &packet, &size, wait_ms) || !ble->listened) return false;
+  if (!ble->stack->receive(ble, &link, &who, &packet, &size, wait_ms) || !ble->listened) return false;
   size_t i = place(ble, link);
   if (!size) { // the end of the link
     if (i < ETHER_BLE_MAX_LINKS) ble->links[i] = 0;
     ether_ended(e, link, "the Bluetooth connection ended");
     return true;
   }
-  if (i < ETHER_BLE_MAX_LINKS && !ble->links[i]) {
+  if (i == ETHER_BLE_MAX_LINKS) return true; // no slot is free
+  if (!ble->links[i]) {
     ble->links[i] = link;
     ble->joined[i] = (ether_ble_joined){ ble->frames[i], ETHER_BLE_FRAME_SIZE, 0, 0, false };
   }
-  if (i < ETHER_BLE_MAX_LINKS && ether_ble_join(&ble->joined[i], packet, size)) ether_receive(e, link, 0, ble->frames[i], ble->joined[i].length);
+  // A frame has one sender: a packet with another `who` drops the unfinished frame, and joins nothing unless it
+  // begins the next one.
+  if (ble->who[i] != who) ble->joined[i].open = false;
+  ble->who[i] = who;
+  if (ether_ble_join(&ble->joined[i], packet, size)) ether_receive(e, link, who, ble->frames[i], ble->joined[i].length);
   return true;
 }
 

@@ -106,7 +106,7 @@ static void take(const char *text, size_t size, size_t number) {
   bool valid = kind == 5 && !memcmp(text, "valid", 5), drop = kind == 4 && !memcmp(text, "drop", 4);
   bool formed = (valid || drop) && end > hex && (end - hex) % 2 == 0 && end + 1 < size;
   size_t length = formed ? (end - hex) / 2 : 0;
-  uint8_t *bytes = malloc(3 * length + 1); // the bytes, then space to write them back and for an entry
+  uint8_t *bytes = malloc(3 * length + 1); // the bytes, then room to write them back and for an entry
   for (size_t i = 0; formed && bytes && i < length; i++) {
     int high = nibble(text[hex + 2 * i]), low = nibble(text[hex + 2 * i + 1]);
     formed = high >= 0 && low >= 0;

@@ -38,8 +38,12 @@
 //       portal_event event;
 //       while (portal_next(&core, &arrival, &event)) handle(&event); // one event at a time
 //     }
+//     if (timer_fired()) portal_tick(&core);                         // marks what is not acknowledged to be resent
 //     portal_flush(&core);                                           // one frame per connection that has something to send
 //   }
+//
+// Call portal_tick from a timer, with a period well above the round-trip time, such as one second: without it,
+// a call or a reply whose frame was lost is never resent, and a visitor that disappeared never frees its slot.
 //
 // THE FRAMES
 //
@@ -53,38 +57,56 @@
 //
 //   - Events are requested one at a time, and each request reads one more piece of the frame. There
 //     is no list of events.
-//   - The core keeps no table of pending calls. A reply event carries the index of the call. When a
-//     connection ends, the application gets one PORTAL_CLOSE, not a reply for each pending call.
-//   - What the application ends itself is not reported back to it: leaving, unexposing, and a call or
-//     a reply of the application's that would need an index above PORTAL_MAX_INDEX. In that last case,
-//     portal_call returns 0, and portal_reply and portal_fail return false.
+//   - The core keeps no table of pending calls. A reply event carries the index that the other side sent, so
+//     the application must ignore a reply to a call that it did not make or that already has its reply
+//     (rule 17). When a connection ends, the application gets one PORTAL_CLOSE, not a reply for each
+//     pending call.
+//   - What the application ends itself is not reported back to it: leaving, unexposing, a call or a
+//     reply of the application's that would need an index above PORTAL_MAX_INDEX, and a reply of the
+//     application's that fits in no frame, not even failed. In the last two cases, portal_call returns 0,
+//     and portal_reply and portal_fail return false.
 //   - Ended frames are sent immediately through `etherSend`. Connection frames are sent at portal_flush,
 //     one per connection.
-//   - A frame carries as many unacknowledged entries as fit in PORTAL_FRAME_SIZE, oldest first.
+//   - A frame carries as many unacknowledged entries as fit in PORTAL_FRAME_SIZE, oldest first. So an ether may
+//     drop a connection frame, or replace it with the next one of the connection, and does not report it.
+//   - A connection frame is due when an entry is queued; when this side accepts an entry; when a frame arrives
+//     with entries, this side accepts none of them, and no entry of this side is waiting to be acknowledged;
+//     when a host gets a frame with sync 0; and at portal_tick, if an entry is waiting. No other frame that
+//     arrives gets a response, such as one that only acknowledges. The exception is a link on which this side
+//     can send only in the response to a frame, as a host over HTTP: there, every frame of the connection gets a
+//     response while an entry of this side is waiting, because the frame that carried the entry may have been
+//     dropped, or its response lost. The ether sets `only_responds` for the frames of such a link.
+//   - If not every entry fits in a frame, the next frame is due when one arrives that acknowledges some of them.
 //   - Nobody is accepted unless `allow` permits it: it is called for every call into what is exposed,
 //     starting with `@enter`, and if the table has no `allow`, every such call is rejected with denied.
 //   - For a name exposed with actions, the core handles each call itself: it runs the action that the
 //     call names and replies with its result, and the application is not notified of that call. A call
 //     that names no action gets unknown. A name exposed with no actions passes every call to the
 //     application.
-//   - A call that the core replies to itself is not accepted while its queue has no space for the
+//   - A call that the core replies to itself is not accepted while its queue has no room for the
 //     reply. The call is resent, like any unacknowledged entry. A reply that can never fit is replaced
 //     with failed. A host accepts a call for an action or for the application only while none of its
 //     own entries is waiting to be acknowledged, so the action's reply, or one the application gives
 //     immediately, finds the queue empty, and an action runs once. Until then, that call is resent too.
 //     A visitor accepts a call from the host as soon as it arrives: if both sides waited for each other,
-//     two calls that cross would wait forever. A host does not call a reserved name on its visitor:
-//     portal_call returns 0 for it, because the visitor's reply, unknown, could wait behind the
-//     visitor's own calls forever.
+//     two calls that cross would wait forever. That includes `@describe`, which the visitor's
+//     application replies to with what the visit provides. A host calls no other reserved name on its
+//     visitor: portal_call returns 0 for it, because the visitor's core would reply to it itself, and
+//     that reply could wait behind the visitor's own calls forever.
+//   - Every call that an action handles gets one reply: what the action queues on the same connection while
+//     it runs leaves room for one, at least for failed. If not even failed fits in a frame, because
+//     PORTAL_FRAME_SIZE is small and the ids and the numbers are long, the connection ends with failed.
 //   - The core has no clock: portal_tick is its only notion of time. A host counts the calls of
 //     portal_tick since each visitor's last frame, and after PORTAL_QUIET_TICKS of them the connection
 //     is quiet. Being quiet does not end the connection, and its unacknowledged entries are still resent.
 //   - When no slot is free, a new visitor gets the slot of a hosted connection that has not opened yet.
 //     If there is none, a quiet connection gives up its slot: it ends with gone, its visitor gets the
 //     ended frame, and the application gets PORTAL_CLOSE. If there is neither, the new visitor gets the
-//     ended frame with failed, and so does a visitor whose id is longer than PORTAL_ID_SIZE.
-//   - The sender's identity, as reported by the ether, is a number, `who`, and a host compares it as a
-//     number.
+//     ended frame with failed, and so does a visitor whose id is longer than PORTAL_ID_SIZE, or for whom
+//     the reply to `@enter` fits in no frame.
+//   - The sender's identity, as reported by the ether, is a number, `who`, which is compared as a number. Each
+//     side remembers one for a connection, and drops every later frame of the connection that has another one: a
+//     host remembers who sent `@enter`, and a visitor who sent the reply to it.
 //   - A frame reaches the core only on a link of its own, or when it is addressed to an id that the
 //     core listens for: on a medium shared with other ends, the ether lets nothing else through. So the
 //     core responds with the ended frame and gone to every frame of a connection it does not know,
@@ -112,7 +134,7 @@
 
 #ifndef PORTALS_H
 #define PORTALS_H
-#define PORTALS_VERSION "0.1.4"
+#define PORTALS_VERSION "0.2.0-beta.1"
 #define PORTALS_FRAMES 1 // the version of the frames, as the paradigm numbers them
 
 #include <stdbool.h>
@@ -217,23 +239,26 @@ typedef enum { PORTAL_OK, PORTAL_DENIED, PORTAL_UNKNOWN, PORTAL_FAILED, PORTAL_G
 
 // Identifies a call. It holds nothing that points into a frame, so it may be kept for a later reply.
 typedef struct {
-  uint32_t connection; // the value portal_enter returned, or the one PORTAL_OPEN carried
+  uint32_t connection; // the value portal_open returned, or the one PORTAL_OPEN carried
   uint32_t index;      // the call's index in that connection
   portal_bytes name;   // the name it concerns: one this side exposes, or the one this side entered
 } portal_ref;
 
+// PORTAL_CALL is a call for the application to reply to: a call into a name this side exposes without actions, or
+// into its visit. Of the reserved names, which start with @, only `@describe` into a visit reaches the application,
+// which replies with what the visit provides. The core replies to every other reserved name itself.
 typedef enum {
-  PORTAL_CALL = 1, // into a name this side exposes without actions, or into its visit: run `method` with the payload in `body`, then pass `ref` to portal_reply or portal_fail
-  PORTAL_REPLY,    // a call from this side ended: `ref.index` is the value portal_call returned
-  PORTAL_OPEN,     // a visitor acknowledged this side's reply to its `@enter`, or this side's portal_enter was accepted
-  PORTAL_CLOSE,    // a connection that opened has ended, or this side's portal_enter ended before it opened
+  PORTAL_CALL = 1, // run `method` with the payload in `body`, then pass `ref` to portal_reply or portal_fail
+  PORTAL_REPLY,    // a reply arrived: `ref.index` is the index it names, which may be no call of this side (rule 17)
+  PORTAL_OPEN,     // a visitor acknowledged this side's reply to its `@enter`, or this side's portal_open was accepted
+  PORTAL_CLOSE,    // a connection that opened has ended, or this side's portal_open ended before it opened
 } portal_event_type;
 
 // One event. `method` and `body` point into the frame, so read them before the next event.
 typedef struct {
   portal_event_type type; // 0 if nothing happened
   portal_ref ref;
-  uint32_t who;        // the sender's identity, as reported by the ether, or 0 if it identifies nobody
+  uint32_t who;        // the sender's identity, as reported by the ether, or 0: it identifies nobody, or `@enter` has no reply yet
   portal_bytes method; // CALL
   portal_code code;    // REPLY, CLOSE
   portal_bytes body;   // a payload for CALL, and for REPLY with code 0; otherwise a message
@@ -246,7 +271,8 @@ typedef struct {
 //   PORTAL_OK      with one packed value written, or nothing written for no value;
 //   another code   with nothing written, or one text string written as the message;
 //   PORTAL_LATER   the application ends the call itself later, with portal_reply or portal_fail and a copy of `call->ref`.
-// `context` is the pointer its actions were exposed with. While it runs, it must not make the core send.
+// `context` is the pointer its actions were exposed with. While it runs, it must not make the core send, and
+// portal_call returns 0 for a call on `call->ref.connection` that would leave no room for the action's own reply.
 typedef portal_code (*portal_run)(const portal_event *call, portal_writer *answer, const void *context);
 
 typedef struct {
@@ -273,7 +299,7 @@ typedef struct {
 // Each one calls its member through the core's table.
 //
 // The method passed to portal_call is copied during the call. Only the name passed to portal_expose or
-// portal_enter, and the description and actions passed to portal_expose, are kept by pointer, so they must stay
+// portal_open, and the description and actions passed to portal_expose, are kept by pointer, so they must stay
 // valid while they are in use.
 // They are not thread-safe: call them from one thread at a time, and never from an interrupt.
 
@@ -287,31 +313,32 @@ static inline bool portal_complete(const portal_api *api);
 
 // Exposes actions under a name, for visitors to enter. It takes the name, a description (or NULL), the actions,
 // and an application pointer that each action receives. The name, the description and the actions are kept by
-// pointer, so they must stay valid while the name is exposed. Returns false if the name is not a valid id, if no
-// slot is free, if an action has no name or no function, or if the set's `check` returned false.
+// pointer, so they must stay valid while the name is exposed. Returns false, and changes nothing, if the name is not a
+// valid id, if it is already exposed, if no slot is free, if an action has no function, if its name is missing, empty or
+// starts with @, or if the set's `check` returned false. To replace what is exposed under a name, unexpose the name first.
 static inline bool portal_expose(portals_core *core, const char *name, const char *description, portal_actions actions,
                                  const void *context);
-// Stops exposing the name. Its visitors get the ended frame.
+// Stops exposing the name, and ends every connection under it: each visitor gets the ended frame with gone.
 static inline void portal_unexpose(portals_core *core, const char *name);
 // Begins a connection with what another core exposes under `name`: makes this side's id and queues the call
 // `@enter`. The connection can be used immediately: calls made before it opens wait behind `@enter`. PORTAL_OPEN
 // or PORTAL_CLOSE follows. Returns the connection, or 0 if no slot is free, or if the name is not a valid id or
 // does not fit in a frame.
-static inline uint32_t portal_enter(portals_core *core, const char *name, uint32_t link);
+static inline uint32_t portal_open(portals_core *core, const char *name, uint32_t link);
 // Queues a call. Returns its index, which the PORTAL_REPLY will carry, or 0 if the call could not be queued, if the
-// connection has ended, or if a host called a reserved name on its visitor.
+// connection has ended, if `method` is empty, or if a host called a reserved name other than `@describe` on its visitor.
 static inline uint32_t portal_call(portals_core *core, uint32_t connection, const char *method, portal_bytes payload);
 // Ends a call with a value: a packed value, or PORTAL_NONE for no value. The call is one that arrived as
 // PORTAL_CALL, or one that an action left for later with PORTAL_LATER: `ref` is the event's, or a copy of it.
-// Returns true once the call has ended, with the given value, or with failed if that does not fit in a frame.
-// Returns false if nothing was queued: either entries of this side are waiting to be acknowledged, and the
-// application calls it again once they are, or the connection has ended.
+// Returns true once the call has ended, with the given value, or with failed if that does not fit in a frame or in
+// the queue. Returns false if nothing was queued: either entries of this side are waiting to be acknowledged, and
+// the application calls it again once they are, or the connection has ended.
 static inline bool portal_reply(portals_core *core, const portal_ref *ref, portal_bytes value);
 // Ends a call with an error: one of the five codes other than PORTAL_OK, and a message saying why, or NULL for no
 // message. Any other code ends the call with failed. Returns true or false as portal_reply does.
 static inline bool portal_fail(portals_core *core, const portal_ref *ref, portal_code code, const char *why);
 // Ends a connection from this side by sending the ended frame with gone. Before PORTAL_OPEN, it gives up entering.
-static inline void portal_leave(portals_core *core, uint32_t connection);
+static inline void portal_close(portals_core *core, uint32_t connection);
 // Sends one frame for each connection that has something to send. Call it once per loop iteration.
 static inline void portal_flush(portals_core *core);
 // Marks every unacknowledged entry to be resent at the next flush, including an `@enter` that is waiting.
@@ -351,6 +378,7 @@ typedef enum {
 typedef struct {
   uint8_t kind;           // portal_piece_kind, or 0 if nothing has been read yet
   bool whole;             // unpacked: every part it names could be read. The core decides what that means
+  bool only_responds;     // set when the frame arrives: on its link, this side can send only in the response to a frame
   uint32_t link, who;     // where the frame came from, and the sender's identity, as reported by the ether
   uint32_t sync, count;   // from the frame: an entry carries its frame's sync
   uint32_t index, reply, code; // an entry's numbers. A code is kept as it was read
@@ -363,12 +391,14 @@ typedef struct {
 typedef struct {
   uint32_t handle;        // the application's handle for the connection, or 0 if this slot is free
   uint16_t quiet;         // a host's count of portal_tick calls since the visitor's last frame, up to PORTAL_QUIET_TICKS
+  bool running;           // an action runs for a call of this connection: what it queues here leaves room for the reply
+  bool more;              // entries did not fit in the last frame: the next one that acknowledges some makes a frame due
   portal_bytes name;      // the name of the exposing side: this side's when hosted, the other side's when this side entered
-  uint32_t link, who;     // the sender: where the other side's latest frame came from, and its identity, as reported by the ether
+  uint32_t link, who;     // where the other side's latest frame came from, and the sender's identity that this side remembers, or 0
   uint32_t first;         // the index this side started counting from: random when hosted, 1 for a visitor
   uint32_t next, sync;    // this side's next index, and the index of the last entry accepted from the other side
   uint16_t count, length; // this side's unacknowledged entries: how many, and their bytes in `queue`
-  bool hosted, opened, dirty;
+  bool hosted, opened, dirty; // `dirty`: a frame is due, and portal_flush sends it
   uint8_t id_length;
   char id[PORTAL_ID_SIZE]; // the visitor's id, made by the visitor
   uint8_t queue[PORTAL_QUEUE_SIZE];
@@ -401,10 +431,10 @@ struct portal_api {
   bool (*expose)(const char *name, const char *description, portal_actions actions, const void *context, portals_core *core);
   void (*unexpose)(const char *name, portals_core *core);
   bool (*receive)(const portal_piece *piece, portal_event *event, portals_core *core);
-  uint32_t (*enter)(const char *name, uint32_t link, portals_core *core);
+  uint32_t (*open)(const char *name, uint32_t link, portals_core *core);
   uint32_t (*call)(uint32_t connection, const char *method, portal_bytes payload, portals_core *core);
   bool (*reply)(const portal_ref *ref, portal_code code, portal_bytes body, portals_core *core);
-  void (*leave)(uint32_t connection, portals_core *core);
+  void (*close)(uint32_t connection, portals_core *core);
   void (*flush)(portals_core *core);
   void (*repeat)(portals_core *core);
 
@@ -443,7 +473,8 @@ typedef struct {
 
 // ───────────────────────────────── functions for an ether ────────────────────
 
-// A complete frame arrived. It is read by portal_next, and must stay in place until then.
+// A complete frame arrived. It is read by portal_next, and must stay in place until then. If this side can send on the link
+// only in the response to a frame that arrives, as a host over HTTP, set `piece.only_responds` of the result.
 portal_arrival portal_arrive(uint32_t link, uint32_t who, const uint8_t *frame, size_t length);
 // Reads the frame's next event. Returns false when there is nothing more.
 bool portal_next(portals_core *core, portal_arrival *arrival, portal_event *event);
@@ -459,10 +490,10 @@ void portal_link_ended(portals_core *core, uint32_t link, const char *why, void 
 bool portal_op_expose(const char *name, const char *description, portal_actions actions, const void *context, portals_core *core);
 void portal_op_unexpose(const char *name, portals_core *core);
 bool portal_op_receive(const portal_piece *piece, portal_event *event, portals_core *core);
-uint32_t portal_op_enter(const char *name, uint32_t link, portals_core *core);
+uint32_t portal_op_open(const char *name, uint32_t link, portals_core *core);
 uint32_t portal_op_call(uint32_t connection, const char *method, portal_bytes payload, portals_core *core);
 bool portal_op_reply(const portal_ref *ref, portal_code code, portal_bytes body, portals_core *core);
-void portal_op_leave(uint32_t connection, portals_core *core);
+void portal_op_close(uint32_t connection, portals_core *core);
 void portal_op_flush(portals_core *core);
 void portal_op_repeat(portals_core *core);
 portal_connection *portal_op_begin(portal_bytes name, bool hosted, uint32_t link, uint32_t who, portals_core *core);
@@ -480,8 +511,8 @@ bool portal_cbor_unpack(portal_reader *from, portal_piece *piece, portals_core *
 bool portal_cbor_pack(portal_writer *into, const portal_piece *piece, portals_core *core);
 
 #define PORTAL_OPERATIONS                                                                                                        \
-  .expose = portal_op_expose, .unexpose = portal_op_unexpose, .receive = portal_op_receive, .enter = portal_op_enter,            \
-  .call = portal_op_call, .reply = portal_op_reply, .leave = portal_op_leave, .flush = portal_op_flush,                          \
+  .expose = portal_op_expose, .unexpose = portal_op_unexpose, .receive = portal_op_receive, .open = portal_op_open,            \
+  .call = portal_op_call, .reply = portal_op_reply, .close = portal_op_close, .flush = portal_op_flush,                          \
   .repeat = portal_op_repeat, .begin = portal_op_begin, .end = portal_op_end, .push = portal_op_push, .decide = portal_op_decide, \
   .start = portal_op_start, .take = portal_op_take, .confirm = portal_op_confirm, .say = portal_op_say, .over = portal_op_over
 
@@ -530,8 +561,8 @@ static inline bool portal_expose(portals_core *core, const char *name, const cha
 static inline void portal_unexpose(portals_core *core, const char *name) {
   core->api->unexpose(name, core);
 }
-static inline uint32_t portal_enter(portals_core *core, const char *name, uint32_t link) {
-  return core->api->enter(name, link, core);
+static inline uint32_t portal_open(portals_core *core, const char *name, uint32_t link) {
+  return core->api->open(name, link, core);
 }
 static inline uint32_t portal_call(portals_core *core, uint32_t connection, const char *method, portal_bytes payload) {
   return core->api->call(connection, method, payload, core);
@@ -543,8 +574,8 @@ static inline bool portal_fail(portals_core *core, const portal_ref *ref, portal
   portal_bytes message = { (const uint8_t *)why, why ? strlen(why) : 0 };
   return core->api->reply(ref, code >= PORTAL_DENIED && code <= PORTAL_TIMEOUT ? code : PORTAL_FAILED, message, core);
 }
-static inline void portal_leave(portals_core *core, uint32_t connection) {
-  core->api->leave(connection, core);
+static inline void portal_close(portals_core *core, uint32_t connection) {
+  core->api->close(connection, core);
 }
 static inline void portal_flush(portals_core *core) {
   core->api->flush(core);

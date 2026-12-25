@@ -1,7 +1,8 @@
 # An ether in C: its two tests, and its size on a small processor.
 #
 #   make test     builds the two tests under the sanitizers, and runs them: a second ether, in memory, under
-#                 two cores, and the stream ether over a pipe in memory
+#                 two cores, and the stream ether over a pipe in memory. Then the fuzz test of the stream ether
+#   make fuzz     runs a libFuzzer program for the stream ether. ../core/tests/fuzz.mk describes it, and the fuzz test
 #   make size     code size and RAM on a Cortex-M33 (needs a clang with ARM targets)
 #   make clean
 #
@@ -16,6 +17,7 @@ CHECKED = -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
 test: $(BUILD)/memory $(BUILD)/stream
 	@$(BUILD)/memory
 	@$(BUILD)/stream
+	@$(FUZZ_TEST)
 
 # Two connection slots, so that a slot that is not freed shows up.
 $(BUILD)/memory: tests/memory.c src/ether.c src/ether.h $(CORE) $(C)/src/portals.h
@@ -49,3 +51,8 @@ clean:
 	  $(BUILD)/one-stream.o
 
 .PHONY: test size clean
+
+# The fuzz test of the stream ether.
+READ = src/ether-stream.c src/ether.c $(CORE)
+READERS = ether_stream
+include $(C)/tests/fuzz.mk

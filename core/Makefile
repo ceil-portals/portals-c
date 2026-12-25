@@ -1,8 +1,10 @@
 # Portals in C, the core: its tests, and its size on a small processor.
 #
-#   make test     runs the tests under the sanitizers, once for each set of limits below, then the paradigm's
+#   make test     runs the tests under the sanitizers, once for each set of limits below: tests/test.c, then
+#                 tests/frames.c, which tests when a frame is sent and what it carries. Then the paradigm's
 #                 test cases: each valid frame must be read and written back to the same bytes, and each drop
-#                 case must be dropped
+#                 case must be dropped. Then the fuzz test, once for each set of limits
+#   make fuzz     runs a libFuzzer program for each frame reader. tests/fuzz.mk describes it, and the fuzz test
 #   make size     reports code size and RAM on a Cortex-M33 (needs a clang with ARM targets)
 #   make clean
 #
@@ -23,8 +25,8 @@ LIMITS_default =
 LIMITS_tight = -DPORTAL_FRAME_SIZE=128 -DPORTAL_QUEUE_SIZE=512 -DPORTAL_ID_SIZE=16 -DPORTAL_MAX_CONNECTIONS=5
 LIMITS_small = -DPORTAL_FRAME_SIZE=100 -DPORTAL_QUEUE_SIZE=128 -DPORTAL_ID_SIZE=16 -DPORTAL_MAX_CONNECTIONS=4
 
-test: $(SETS:%=$(BUILD)/test-%) $(BUILD)/paradigm
-	@for set in $(SETS); do \
+test: $(SETS:%=$(BUILD)/test-%) $(SETS:%=$(BUILD)/test-frames-%) $(BUILD)/paradigm
+	@for set in $(SETS) $(SETS:%=frames-%); do \
 	  if [ -n "$(V)" ]; then $(BUILD)/test-$$set || exit 1; \
 	  elif $(BUILD)/test-$$set > $(BUILD)/test-$$set.log 2>&1; then echo "c, $$set limits: $$(tail -1 $(BUILD)/test-$$set.log)"; \
 	  else cat $(BUILD)/test-$$set.log; exit 1; fi; \
@@ -33,6 +35,11 @@ test: $(SETS:%=$(BUILD)/test-%) $(BUILD)/paradigm
 	elif $(BUILD)/paradigm $(abspath $(PARADIGM))/examples.txt > $(BUILD)/paradigm.log 2>&1; then \
 	  echo "c, the paradigm's cases: $$(tail -1 $(BUILD)/paradigm.log)"; \
 	else cat $(BUILD)/paradigm.log; exit 1; fi
+	@$(FUZZ_TEST)
+
+$(BUILD)/test-frames-%: src/portals.c src/cbor.c src/portals.h tests/frames.c
+	@mkdir -p $(BUILD)
+	@$(CC) $(CHECKED) $(LIMITS_$*) src/portals.c src/cbor.c tests/frames.c -o $@
 
 $(BUILD)/test-%: src/portals.c src/cbor.c src/portals.h tests/test.c
 	@mkdir -p $(BUILD)
@@ -67,3 +74,9 @@ clean:
 	  $(BUILD)/probe.o
 
 .PHONY: test size clean
+
+# The fuzz tests of the frame readers.
+C = .
+READ = src/portals.c src/cbor.c
+READERS = portal_cbor_unpack portal_arrive sequence
+include tests/fuzz.mk

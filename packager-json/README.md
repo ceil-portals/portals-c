@@ -11,8 +11,10 @@ The library uses no heap, and needs `strtod` and `snprintf` from the C library.
 | `src/portals_json.h` | The whole API: the four functions that convert a frame or a value between JSON text and CBOR bytes |
 | `src/portals_json.c` | The JSON packager, used by an ether. The core does not need it |
 | `tests/json.c` | Tests the JSON packager, including against the paradigm's test cases and through a core |
+| `tests/nesting.c` | Tests payloads of deeply nested arrays and maps, at the limits of the nesting and beyond them |
+| `tests/fuzz.c` | The fuzz test of the four functions, with the inputs of `tests/fuzz.h` in `../core` |
 | `tests/convert.c` | `convert`, a command-line tool for testing the JSON packager from other programs. It converts each line of its input with the packager |
-| `Makefile` | `make test` |
+| `Makefile` | `make test` and `make fuzz` |
 
 ## Usage
 
@@ -38,10 +40,13 @@ uint8_t frame[PORTAL_JSON_FRAME_SIZE(sizeof body)]; // `body` holds the text tha
 portal_writer w = PORTAL_WRITER(frame);
 if (portal_json_to_frame((portal_bytes){ body, length }, &w)) {
   portal_arrival arrival = portal_arrive(link, who, frame, w.length);
+  arrival.piece.only_responds = true; // a server over HTTP can send only in the response to a request
   portal_event event;
   while (portal_next(&core, &arrival, &event)) handle(&event);
 }
 ```
+
+If no request is open on the link, `http_respond` drops the text. With `only_responds` set, the core sends the same calls and replies in the response to the visitor's next request.
 
 Each function writes to one of the core's writers, a `portal_writer`, which keeps counting after its capacity is reached. `PORTAL_JSON_TEXT_SIZE(n)` and `PORTAL_JSON_FRAME_SIZE(n)` are the largest result sizes for n bytes of input, so a buffer of that size always holds the result: up to 15 bytes of text for each byte of a frame, and up to 3 bytes of a frame for each byte of text.
 
@@ -53,12 +58,20 @@ A payload is any JSON value as text, and any CBOR value as bytes. When text is c
 
 A part of a text frame that cannot be read, such as a `sync` that is not a number or an entry with no `index`, is written, at the same position, as bytes that the core cannot read. So the core decides what the paradigm's rules require, just as it does for a frame that arrives as bytes. `src/portals_json.h` and the top of `src/portals_json.c` describe every case.
 
+A payload that cannot be converted, because it is nested deeper than 64 levels or contains a number too large for a 64-bit float, does not end the connection. The core accepts its entry, and the payload is the single byte `FF`. That is not a CBOR value, so every function that reads a value fails on it, and the reader's `at` is `NULL` after that:
+
+- **In a call**, the action runs. If it reads its payload, it returns the error that it returns for any payload it cannot read, such as `PORTAL_FAILED`. An action that does not read its payload runs as usual.
+- **In a reply**, you get `PORTAL_REPLY` with the code `PORTAL_OK` and a value that you cannot read. Treat the call as failed.
+
 ## Testing
 
 ```sh
-make test        # runs the tests under the sanitizers, then the convert tool on one frame
+make test        # runs the tests under the sanitizers, then the convert tool on one frame, and a fuzz test of the four functions
 make test V=1    # the same, showing every test
+make fuzz        # runs the checks of the fuzz test with libFuzzer
 ```
+
+The fuzz test passes mutated copies of the paradigm's test cases to each function, the same ones in every run. `INPUTS=` sets their number for each function (default: 10000). `make fuzz` needs a clang with the libFuzzer runtime, and runs for 30 seconds for each function, or for the time you specify with `FUZZ_SECONDS=`.
 
 The tests include the paradigm's test cases, so [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm) must be next to this repository, as `../../portals-paradigm` from this folder, or in the folder you specify with `PARADIGM=`.
 

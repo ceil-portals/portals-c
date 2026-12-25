@@ -7,8 +7,8 @@
 // ids. Part 5 is a long random run over a wire that loses, duplicates and reorders frames. Part 6 tests
 // the scope: a feature that replaces a member, what the ether was asked to listen for, a table with an
 // omitted member, and a table with no `allow`. Part 7 tests the actions: names exposed with actions,
-// whose calls the core handles. Part 8 tests how the application ends a call, a link that has ended, and
-// the helpers for values.
+// whose calls the core handles, and a host whose frames have little room for a reply. Part 8 tests how
+// the application ends a call, a link that has ended, and the helpers for values.
 //
 // The tests act as the ether: a node's link may be shared with other ends, and then a frame reaches
 // the node's core only if it is addressed to an id that the core listens for.
@@ -64,10 +64,10 @@ static bool same_bytes(portal_bytes one, portal_bytes other) {
   return one.length == other.length && (!one.length || !memcmp(one.at, other.at, one.length));
 }
 // The reply to @describe for a name exposed with no actions, written by hand: { "id": name, "description": what, "actions": {} }.
+// With no name, the reply of a visitor that provides no actions, with no "id": { "description": what, "actions": {} }.
 static portal_bytes described(portal_writer w, const char *name, const char *what) {
-  portal_write(&w, PORTAL_MAP, 3);
-  portal_write_text(&w, "id");
-  portal_write_text(&w, name);
+  portal_write(&w, PORTAL_MAP, name ? 3u : 2u);
+  if (name) portal_write_text(&w, "id"), portal_write_text(&w, name);
   portal_write_text(&w, "description");
   portal_write_text(&w, what);
   portal_write_text(&w, "actions");
@@ -176,12 +176,14 @@ struct node {
   } heard[16]; // what the core listens for: an id, on a link or on every link (0)
   int hearing;
   bool dead, shut;    // gone for good; accepts nobody
+  const char *drops;  // the method at which its `allow` unexposes its name and enters another one on link 2, or NULL
   uint32_t starts[4]; // the indexes its connections count from, in turn, or 0 for a random one
   size_t started;
+  portal_bytes provides; // its reply to @describe into its visits, or none: then its app fails that call with unknown
   // What the tests look at.
   outcome replies[64];
   int reply_count, opens, entered, closes, calls, bumps, refused, asked_in, checkouts, steps;
-  uint32_t opened, closed;
+  uint32_t opened, closed, who; // `who`: the sender's identity in the latest event
   portal_code closed_with;
   char reason[32];
   // Calls that end later: each one first calls its caller back.
@@ -207,7 +209,7 @@ typedef struct {
 
 static packet wire[128], corpus[128], kept, nothing;
 static size_t sent, taken, longest, frames;
-static node pool[96];
+static node pool[176];
 static size_t nodes;
 static bool trace, muted;
 static bool (*lose)(const packet *); // loses one frame
@@ -296,6 +298,7 @@ static bool allow(const portal_event *call, portals_core *core) {
   node *self = getFromState(core, context);
   bool entering = portal_is(call->method, "@enter");
   self->asked_in += entering;
+  if (self->drops && portal_is(call->method, self->drops)) portal_unexpose(core, self->name), portal_open(core, "elsewhere", 2);
   return !portal_is(call->method, "secret") && !(entering && self->shut);
 }
 
@@ -314,6 +317,10 @@ static uint32_t drawn(void) {
   if (reading && reading->started < 4 && reading->starts[reading->started]) return reading->starts[reading->started++] - 1;
   return random32();
 }
+
+// Random bits that are always the same, as on a device that starts with the same seed each time: every visit has the id
+// 7777777777777777.
+static uint32_t sevens(void) { return 7; }
 
 // Every node's table: the library's members, the packager, and the ether of these tests.
 static const portal_api wired = { .etherSend = carry, .etherListen = listen_for, .etherUnlisten = stop_listening,
@@ -344,7 +351,7 @@ static void act(node *self, const portal_event *event) {
     self->steps++;
     portal_reply(core, &event->ref, PORTAL_NONE);
   } else if (portal_is(event->method, "quit")) { // leaves while the frame that carried the call is still being read
-    portal_leave(core, event->ref.connection);
+    portal_close(core, event->ref.connection);
   } else if (portal_is(event->method, "checkout") || portal_is(event->method, "greet")) {
     bool greeting = portal_is(event->method, "greet");
     size_t i = 0;
@@ -358,6 +365,8 @@ static void act(node *self, const portal_event *event) {
     self->waiting[i].greeting = greeting;
     self->waiting[i].asked = portal_call(core, event->ref.connection, greeting ? "name" : "progress", PORTAL_NONE);
     self->waiting[i].busy = true;
+  } else if (portal_is(event->method, "@describe") && self->provides.at) { // @describe from its host into this visit
+    portal_reply(core, &event->ref, self->provides);
   } else if (!portal_is(event->method, "hang")) {
     portal_fail(core, &event->ref, PORTAL_UNKNOWN, NULL);
   }
@@ -368,6 +377,7 @@ static void app(node *self, const portal_event *event) {
   portals_core *core = &self->core;
   uint8_t room[64];
   char words[48];
+  self->who = event->who;
   if (event->type == PORTAL_OPEN) {
     if (portal_is(event->ref.name, self->name)) self->opens++, self->opened = event->ref.connection;
     else self->entered++;
@@ -444,6 +454,10 @@ static void arrive(node *to, const uint8_t *bytes, size_t length) {
 }
 
 static node *make(const char *name) {
+  if (nodes == sizeof pool / sizeof *pool) {
+    printf("  FAIL  the pool has too few nodes\n---\nFAIL\n");
+    exit(1);
+  }
   node *n = &pool[nodes++];
   n->name = name;
   setInState(&n->core, api, &wired);
@@ -612,15 +626,18 @@ typedef struct {
   uint32_t key; // the visitor's connection
 } pair;
 
-// A visitor that has entered the sensor and bumped it once, with everything acknowledged. The sensor has
-// sent 50000, the reply to @enter, and 50001, the reply to the bump.
-static pair bumped(void) {
-  pair p = { make("v"), NULL, 0 };
-  p.s = sensor(p.v, 50000, 0);
-  p.key = portal_enter(&p.v->core, "sensor", 1);
-  portal_call(&p.v->core, p.key, "bump", PORTAL_NONE);
+// A visitor enters a sensor and bumps it once, with everything acknowledged.
+static pair bump(node *v, node *s) {
+  pair p = { v, s, portal_open(&v->core, "sensor", 1) };
+  portal_call(&v->core, p.key, "bump", PORTAL_NONE);
   run();
   return p;
+}
+
+// The same with a sensor that counts from 50000: it has sent 50000, the reply to @enter, and 50001, the reply to the bump.
+static pair bumped(void) {
+  node *v = make("v");
+  return bump(v, sensor(v, 50000, 0));
 }
 
 // Writes the visitor's frame with `sync`, carrying the call to `bump` as entry 3.
@@ -630,6 +647,11 @@ static size_t after(portal_writer w, pair p, uint32_t sync) {
 }
 
 static bool from_quiet(const packet *k) { return k->from == quiet; }
+
+// The three kinds of connection frame in an exchange: one with a call, one with a reply, and one with only a sync.
+static bool with_call(const packet *k) { return entry_of(k, 0).name.at; }
+static bool with_reply(const packet *k) { return entry_of(k, 0).reply; }
+static bool with_sync(const packet *k) { return seen_of(k).which == 0 && !seen_of(k).count; }
 
 // ── the long random run: its own air, where frames get lost, duplicated and reordered ──
 
@@ -646,7 +668,7 @@ static void fly(uint32_t link, const uint8_t *frame, size_t length, portals_core
   node *from = getFromState(core, context);
   record(frame, length);
   sent_from_heard(from, link, frame, length);
-  if (in_air == 32) return; // no space in the air: as good as lost
+  if (in_air == 32) return; // no room in the air: as good as lost
   flying *k = &air[in_air++];
   k->to = from->links[link].to, k->link = from->links[link].link, k->who = from->links[link].who, k->length = length;
   memcpy(k->bytes, frame, length);
@@ -699,6 +721,18 @@ static bool patient(portal_connection *c, portal_event *event, portal_bytes meth
   pushes++;
   if (method.at && getFromState(c, count) >= 3) return false;
   return under->push(c, event, method, reply, code, body, core);
+}
+
+// A packager that adds an item of `padding` bytes to each connection frame, after the entries, where a receiver ignores
+// it. The entries get the room of a frame that is smaller by those bytes. The ended frame is as the library packs it.
+static size_t padding;
+
+static bool padded(portal_writer *into, const portal_piece *piece, portals_core *core) {
+  static const uint8_t none[PORTAL_FRAME_SIZE];
+  portal_cbor_pack(into, piece, core);
+  if (piece->kind == PORTAL_PIECE_HEAD && into->capacity) into->bytes[0]++; // a list of 6 items
+  if (piece->kind == PORTAL_PIECE_FOOT) portal_write_bytes(into, PORTAL_BYTES, (portal_bytes){ none, padding });
+  return into->length <= into->capacity;
 }
 
 // ── the actions ──────────────────────────────────────────────────────────────
@@ -769,9 +803,18 @@ static portal_code crowding(const portal_event *call, portal_writer *answer, con
   portal_write_bytes(answer, PORTAL_BYTES, (portal_bytes){ plenty, 40 });
   return PORTAL_OK;
 }
+// Calls its visitor back with `progress`: once with its own payload, then with none until `portal_call` returns 0. Then it
+// ends the call that `later` left, with no value, and keeps whether that reply was queued. Its own value is 5.
+static bool ended_later;
+static portal_code flooding(const portal_event *call, portal_writer *answer, const void *context) {
+  portal_call(&lamp->core, call->ref.connection, "progress", call->body);
+  while (portal_call(&lamp->core, call->ref.connection, "progress", PORTAL_NONE)) continue;
+  ended_later = portal_reply(&lamp->core, &acted.later, PORTAL_NONE);
+  return pricing(call, answer, context);
+}
 static const portal_action lamp_actions[] = { { "price", pricing },     { "refuse", refusing },   { "tally", tallying },
                                               { "overflow", overflowing }, { "outgrow", outgrowing }, { "later", deferring },
-                                              { "greet", greeting },   { "crowd", crowding } };
+                                              { "greet", greeting },   { "crowd", crowding },     { "flood", flooding } };
 // The names of a sensor's actions, for what @describe reports about them.
 static const portal_action sensor_actions[] = { { "read", pricing }, { "echo", pricing }, { "ask", pricing }, { "bump", pricing },
                                                 { "close", pricing } };
@@ -833,7 +876,7 @@ static void tell_close(const portal_event *event, portals_core *core) {
 // would: up to twice, so that a loop that also went on to the new visits would still end.
 static void tell_close_and_enter(const portal_event *event, portals_core *core) {
   tell_close(event, core);
-  if (told_count <= 2) portal_enter(core, "hub", 1);
+  if (told_count <= 2) portal_open(core, "hub", 1);
 }
 
 int main(void) {
@@ -856,13 +899,13 @@ int main(void) {
   portal_expose(&shop->core, "shop", "a shop", PORTAL_NO_ACTIONS, NULL);
 
   // Describing: the visitor enters, asks and leaves.
-  uint32_t visit = portal_enter(&alice->core, "shop", 1);
+  uint32_t visit = portal_open(&alice->core, "shop", 1);
   check("exposing listens for the name on every link, and entering for my new id on its link, before a frame leaves",
         hears(shop, portal_bytes_of("shop"), 0) && hears(alice, id_in(alice, visit), 1) && alice->hearing == 1 && sent == 0);
   a = portal_call(&alice->core, visit, "@describe", PORTAL_NONE);
   run();
   check("describe gives what the name was exposed with", replied(alice, visit, a, PORTAL_OK) && same_bytes(body_of(alice, visit, a), description));
-  portal_leave(&alice->core, visit);
+  portal_close(&alice->core, visit);
   run();
   bool let_go = !hears(alice, id_in(alice, visit), 1) && alice->hearing == 0; // before its slot is reused
   check("describing enters and leaves: the host saw one visitor come and go",
@@ -889,7 +932,7 @@ int main(void) {
 
   // Entering, and replying to the host's calls back during the visit.
   int visits = shop->opens;
-  visit = portal_enter(&alice->core, "shop", 1);
+  visit = portal_open(&alice->core, "shop", 1);
   a = portal_call(&alice->core, visit, "price", PORTAL_NONE);
   run();
   check("a call made before @enter is replied to waits behind it, and ends with its value", a && as_uint(body_of(alice, visit, a)) == 5);
@@ -901,7 +944,7 @@ int main(void) {
   run();
   check("the call back ran on the visiting side", alice->steps == 1);
   check("the reply was lost, so the call is still waiting", !reply_to(alice, visit, a));
-  portal_tick(&alice->core);
+  portal_tick(&shop->core);
   run();
   check("after the repeat the call ends with its value", replied(alice, visit, a, PORTAL_OK) && pair_number(body_of(alice, visit, a)) == 7001);
   inject(kept.from, kept.to, kept.link, kept.who, kept.bytes, kept.length); // the frame that carried the call, once more, late
@@ -934,12 +977,12 @@ int main(void) {
   check("a frame with the right id under another sign-in changes nothing", (uint32_t)shop->checkouts == d && as_uint(body_of(alice, visit, a)) == 5);
 
   int closes = shop->closes;
-  portal_leave(&alice->core, visit);
+  portal_close(&alice->core, visit);
   run();
   check("the exposed side was told when the visitor left", shop->closes == closes + 1 && shop->closed == shop->opened && !strcmp(shop->reason, "left"));
   check("a call after leaving is not taken", !portal_call(&alice->core, visit, "price", PORTAL_NONE));
 
-  visit = portal_enter(&alice->core, "shop", 1);
+  visit = portal_open(&alice->core, "shop", 1);
   a = portal_call(&alice->core, visit, "price", PORTAL_NONE);
   run();
   portal_unexpose(&shop->core, "shop");
@@ -956,7 +999,7 @@ int main(void) {
   join(alpha, 1, beta, 1, 0);
   portal_expose(&alpha->core, "alpha", "an alpha", PORTAL_NO_ACTIONS, NULL);
   portal_expose(&beta->core, "beta", "a beta", PORTAL_NO_ACTIONS, NULL);
-  uint32_t into_beta = portal_enter(&alpha->core, "beta", 1), into_alpha = portal_enter(&beta->core, "alpha", 1);
+  uint32_t into_beta = portal_open(&alpha->core, "beta", 1), into_alpha = portal_open(&beta->core, "alpha", 1);
   a = portal_call(&alpha->core, into_beta, "name", PORTAL_NONE);
   b = portal_call(&beta->core, into_alpha, "name", PORTAL_NONE);
   c = portal_call(&beta->core, into_alpha, "greet", PORTAL_NONE);
@@ -972,9 +1015,9 @@ int main(void) {
   portal_bytes about_shop = described(PORTAL_WRITER(about), "shop", "a shop"), chat_about = described(PORTAL_WRITER(about_chat), "chat", "a chat");
   portal_expose(&host->core, "shop", "a shop", PORTAL_NO_ACTIONS, NULL);
   portal_expose(&host->core, "chat", "a chat", PORTAL_NO_ACTIONS, NULL);
-  uint32_t in_shop = portal_enter(&eve->core, "shop", 1);
+  uint32_t in_shop = portal_open(&eve->core, "shop", 1);
   run();
-  uint32_t in_chat = portal_enter(&eve->core, "chat", 1);
+  uint32_t in_chat = portal_open(&eve->core, "chat", 1);
   a = portal_call(&eve->core, in_shop, "what", PORTAL_NONE);
   b = portal_call(&eve->core, in_chat, "what", PORTAL_NONE);
   c = portal_call(&eve->core, in_shop, "@describe", PORTAL_NONE);
@@ -984,7 +1027,7 @@ int main(void) {
   check("describing picks the right name",
         replied(eve, in_shop, c, PORTAL_OK) && same_bytes(body_of(eve, in_shop, c), about_shop) && same_bytes(body_of(eve, in_chat, d), chat_about));
 
-  uint32_t bobs = portal_enter(&bob->core, "shop", 1);
+  uint32_t bobs = portal_open(&bob->core, "shop", 1);
   a = portal_call(&eve->core, in_shop, "greet", PORTAL_NONE);
   b = portal_call(&bob->core, bobs, "greet", PORTAL_NONE);
   c = portal_call(&eve->core, in_shop, "greet", PORTAL_NONE);
@@ -994,7 +1037,7 @@ int main(void) {
         says(eve, in_shop, a, "hello eve") && says(bob, bobs, b, "hello bob") && says(eve, in_shop, c, "hello eve") && says(bob, bobs, d, "hello bob"));
   check("the two visitors came with different ids", !same_bytes(id_in(eve, in_shop), id_in(bob, bobs)));
 
-  uint32_t second = portal_enter(&eve->core, "shop", 1);
+  uint32_t second = portal_open(&eve->core, "shop", 1);
   run();
   a = portal_call(&eve->core, in_shop, "echo", pack_uint(PORTAL_WRITER(room), 1));
   b = portal_call(&eve->core, second, "echo", pack_uint(PORTAL_WRITER(about), 2));
@@ -1002,7 +1045,7 @@ int main(void) {
   check("two opens of one name get two ids and do not mix",
         second && second != in_shop && !same_bytes(id_in(eve, in_shop), id_in(eve, second)) && as_uint(body_of(eve, in_shop, a)) == 1 &&
           as_uint(body_of(eve, second, b)) == 2);
-  portal_leave(&eve->core, in_shop);
+  portal_close(&eve->core, in_shop);
   run();
   b = portal_call(&eve->core, second, "echo", pack_uint(PORTAL_WRITER(room), 3));
   run();
@@ -1013,7 +1056,7 @@ int main(void) {
   {
     // a. The host restarts, and the visitor resends its unacknowledged call.
     node *v = make("v"), *s = sensor(v, 50000, 0);
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     run();
     portal_call(&v->core, key, "bump", PORTAL_NONE);
     quiet = s, lose = from_quiet; // bump runs, and its reply is lost
@@ -1030,7 +1073,7 @@ int main(void) {
     // b. As in a, and a copy of the first frame arrives after the restart, before the call is resent.
     node *v = make("v"), *s = sensor(v, 50000, 0);
     since = sent;
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     run();
     packet late = *from_since(since, v);
     portal_call(&v->core, key, "bump", PORTAL_NONE);
@@ -1051,7 +1094,7 @@ int main(void) {
     // c. Enter, one call, leave. Then the same three frames arrive once more.
     node *v = make("v"), *s = sensor(v, 50000, 100);
     since = sent;
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     run();
     packet enter = *from_since(since, v);
     since = sent;
@@ -1059,7 +1102,7 @@ int main(void) {
     run();
     packet call = *from_since(since, v);
     since = sent;
-    portal_leave(&v->core, key);
+    portal_close(&v->core, key);
     packet left = *from_since(since, v);
     run();
     since = sent;
@@ -1071,7 +1114,7 @@ int main(void) {
     // d. As in b, with nothing left to acknowledge. Then the visitor makes a new call.
     node *v = make("v"), *s = sensor(v, 50000, 0);
     since = sent;
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     run();
     packet late = *from_since(since, v);
     portal_call(&v->core, key, "bump", PORTAL_NONE);
@@ -1089,7 +1132,7 @@ int main(void) {
   {
     // Rule 5: from which sync the host accepts entries.
     node *v = make("v"), *s = sensor(v, 50000, 0);
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     portal_flush(&v->core);
     hand(); // the visitor's first frame
     int at_beginning = s->opens;
@@ -1139,10 +1182,100 @@ int main(void) {
     taken = sent;
   }
   {
+    // Rule 5, for a visitor. The host has its entries 1 and 2, and the frame with 3 and 4, two calls, is lost. Then a frame
+    // with a call of the host arrives, with one of these syncs.
+    static const struct {
+      uint32_t sync;
+      bool valid;
+      int waiting; // the entries of the visitor that are not acknowledged after it
+    } cases[] = { { 0, false, 2 }, { 1, true, 2 }, { 3, true, 1 }, { 4, true, 0 }, { 5, false, 2 }, { 4294967295u, false, 2 } };
+    bool ended = true, accepted = true;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+      pair p = bumped();
+      const portal_connection *visits = place(p.v, p.key);
+      portal_call(&p.v->core, p.key, "hang", PORTAL_NONE), portal_call(&p.v->core, p.key, "hang", PORTAL_NONE);
+      portal_flush(&p.v->core);
+      since = taken = sent;
+      arrive(p.v, raw,
+             written(PORTAL_WRITER(raw), portal_bytes_of("sensor"), id_in(p.v, p.key), cases[i].sync, 1,
+                     (portal_bytes[]){ calling(PORTAL_WRITER(e1), 50002, "hang") }));
+      bool right = getFromState(visits, count) == cases[i].waiting;
+      if (cases[i].valid) accepted = accepted && right && !p.v->closes && p.v->calls == 1 && !count_since(since, p.v);
+      else
+        ended = ended && right && p.v->closes == 1 && p.v->closed == p.key && p.v->closed_with == PORTAL_GONE && !p.v->calls &&
+                !strcmp(said(since, p.v), "gone") && !portal_call(&p.v->core, p.key, "bump", PORTAL_NONE);
+      taken = sent;
+    }
+    check("a visitor gets sync 0, or a sync above its last index: the visit ends with gone, and nothing in the frame is acknowledged or accepted", ended);
+    check("a visitor gets a sync from 1 to its last index: the visit goes on", accepted);
+
+    // Before `@enter` has its reply, the visitor has sent only 1, although two calls wait behind it.
+    ended = true;
+    for (uint32_t sync = 0; sync < 5; sync++) {
+      node *v = make("v"), *nobody = make("nobody");
+      nobody->dead = true;
+      join(v, 1, nobody, 1, 0);
+      uint32_t key = portal_open(&v->core, "sensor", 1);
+      portal_call(&v->core, key, "hang", PORTAL_NONE), portal_call(&v->core, key, "hang", PORTAL_NONE);
+      portal_flush(&v->core);
+      since = taken = sent;
+      arrive(v, raw,
+             written(PORTAL_WRITER(raw), portal_bytes_of("sensor"), id_in(v, key), sync, 1,
+                     (portal_bytes[]){ replying(PORTAL_WRITER(e1), 50000, 1, PORTAL_OK, PORTAL_NONE) }));
+      ended = ended && (sync == 1 ? v->entered == 1 && !v->closes
+                                  : !v->entered && v->closes == 1 && v->closed_with == PORTAL_GONE && !strcmp(said(since, v), "gone"));
+      taken = sent;
+    }
+    check("before @enter is replied to, a visit ends with gone at any sync but 1, whatever calls wait behind it", ended);
+
+    // Rule 15 comes first: a sync that cannot be read.
+    pair p = bumped();
+    portal_writer x = PORTAL_WRITER(raw); // [0, "sensor", id, "x", []]
+    portal_write(&x, PORTAL_LIST, 5);
+    portal_write(&x, PORTAL_UINT, 0);
+    portal_write_text(&x, "sensor");
+    portal_write_bytes(&x, PORTAL_TEXT, id_in(p.v, p.key));
+    portal_write_text(&x, "x");
+    portal_write(&x, PORTAL_LIST, 0);
+    since = sent;
+    arrive(p.v, raw, x.length);
+    check("a visitor gets a sync that cannot be read: the visit ends with failed, and not with gone",
+          !strcmp(said(since, p.v), "failed") && p.v->closed_with == PORTAL_FAILED);
+    taken = sent;
+  }
+  {
+    // Rule 5, for a visitor that starts again with the id of its last visit. The host still holds that connection, with sync
+    // 2. The second time, the visitor also makes two calls before the visit opens.
+    static portal_api repeats;
+    repeats = wired, repeats.random = sevens;
+    bool ended = true, enters = true;
+    for (int calls = 0; calls <= 2; calls += 2) {
+      node *v = make("v"), *s = sensor(v, 50000, 100), *again = make("v");
+      setInState(&v->core, api, &repeats), setInState(&again->core, api, &repeats);
+      uint32_t key = portal_open(&v->core, "sensor", 1);
+      portal_call(&v->core, key, "bump", PORTAL_NONE);
+      run();
+      v->dead = true;
+      join(again, 1, s, 1, 0);
+      since = sent;
+      key = portal_open(&again->core, "sensor", 1);
+      for (int i = 0; i < calls; i++) portal_call(&again->core, key, "bump", PORTAL_NONE);
+      run();
+      ended = ended && sent - since == 3 && again->closes == 1 && again->closed == key && again->closed_with == PORTAL_GONE && !again->entered &&
+              s->closes == 1 && s->closed_with == PORTAL_GONE && !held_on(s, 1, false) && s->bumps == 1;
+      key = portal_open(&again->core, "sensor", 1);
+      a = portal_call(&again->core, key, "bump", PORTAL_NONE);
+      run();
+      enters = enters && again->entered == 1 && as_uint(body_of(again, key, a)) == 2;
+    }
+    check("a visitor enters with the id of a connection that the host still holds: three frames are sent, both sides end with gone", ended);
+    check("after that, the visitor enters with the same id", enters);
+  }
+  {
     // Rule 4: an error in the reply to @enter means that the visitor is rejected.
     node *v = make("v"), *s = sensor(v, 50000, 300);
     since = sent;
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     portal_flush(&v->core);
     packet enter = *from_since(since, v);
     hand(); // the host begins the connection
@@ -1164,7 +1297,7 @@ int main(void) {
   {
     // Rule 4: a payload in the reply to @enter is not read.
     node *v = make("v"), *s = sensor(v, 50000, 0);
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     portal_flush(&v->core);
     hand();
     portal_flush(&s->core);
@@ -1182,7 +1315,7 @@ int main(void) {
     node *v = make("v"), *s = sensor(v, 50000, 0);
     s->shut = true;
     since = sent;
-    portal_enter(&v->core, "sensor", 1);
+    portal_open(&v->core, "sensor", 1);
     portal_flush(&v->core);
     packet enter = *from_since(since, v);
     hand();
@@ -1202,18 +1335,18 @@ int main(void) {
     join(more, 1, full, 2, 0);
     join(sleeper, 1, full, 3, 0);
     portal_expose(&full->core, "room", "a room", PORTAL_NO_ACTIONS, NULL);
-    uint32_t asleep = portal_enter(&sleeper->core, "room", 1);
+    uint32_t asleep = portal_open(&sleeper->core, "room", 1);
     run();
     uint32_t slept = full->opened;
     for (int i = 1; i < PORTAL_QUIET_TICKS; i++) portal_tick(&full->core); // one short of quiet
-    for (int i = 1; i < PORTAL_MAX_CONNECTIONS; i++) portal_enter(&crowd->core, "room", 1);
+    for (int i = 1; i < PORTAL_MAX_CONNECTIONS; i++) portal_open(&crowd->core, "room", 1);
     run();
-    uint32_t key = portal_enter(&more->core, "room", 1);
+    uint32_t key = portal_open(&more->core, "room", 1);
     run();
     check("no room for one more visitor: the ended frame with failed",
           full->opens == PORTAL_MAX_CONNECTIONS && more->closes == 1 && more->closed == key && more->closed_with == PORTAL_FAILED);
     portal_tick(&full->core); // now the sleeper is quiet, and the crowd is not
-    key = portal_enter(&more->core, "room", 1);
+    key = portal_open(&more->core, "room", 1);
     portal_flush(&more->core);
     hand(); // the new visitor's first frame, and the ended frame it causes
     bool ended = full->closes == 1 && full->closed == slept && full->closed_with == PORTAL_GONE && full->opens == PORTAL_MAX_CONNECTIONS &&
@@ -1239,9 +1372,9 @@ int main(void) {
   {
     // Rules 2 and 7: until @enter gets its reply, the visitor's frame carries only @enter; a truncated queue.
     // The calls are @ping, which the core replies to itself, with unknown: a host accepts as many of those as
-    // its queue has space for, whereas it accepts a call for the app only once its own entries are acknowledged.
+    // its queue has room for, whereas it accepts a call for the app only once its own entries are acknowledged.
     node *v = make("v"), *s = sensor(v, 50000, 0);
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     for (int n = 0; n < 3; n++) portal_call(&v->core, key, "@ping", PORTAL_NONE); // made before @enter gets its reply
     since = sent;
     portal_flush(&v->core);
@@ -1278,10 +1411,10 @@ int main(void) {
   {
     // Rule 2: giving up before @enter gets its reply.
     node *v = make("v"), *s = sensor(v, 50000, 0);
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     portal_flush(&v->core);
     since = sent;
-    portal_leave(&v->core, key);
+    portal_close(&v->core, key);
     check("a visitor gives up before @enter is replied to: the ended frame with gone", !strcmp(said(since, v), "gone") && v->closes == 0);
     run();
     check("and the host, where it had not opened, is not told", s->opens == 0 && s->closes == 0);
@@ -1296,6 +1429,42 @@ int main(void) {
           one.s->closes == 1 && one.s->closed_with == PORTAL_FAILED && two.s->closes == 1 && two.s->closed_with == PORTAL_FAILED &&
             count_since(since, one.s) + count_since(since, two.s) == 0);
     taken = sent;
+  }
+  {
+    // Rule 10: while a call is decided, `allow` unexposes the name, and enters another one, which gets the slot that this
+    // frees. The connection has ended with gone, so the call gets no reply, no action runs, and the app receives no event.
+    static const char *const methods[] = { "@describe", "@ping", "bump", "secret" };
+    node *nobody = make("nobody");
+    nobody->dead = true;
+    bool all_gone = true;
+    for (int i = 0; i < 8; i++) {
+      node *v = make("v"), *s = sensor(v, 50000, 0);
+      bool acts = i % 2; // the name is exposed with actions, or with none
+      if (acts) portal_unexpose(&s->core, "sensor"), portal_expose(&s->core, "sensor", "a gauge", PORTAL_ACTIONS(sensor_actions), NULL);
+      pair p = bump(v, s);
+      const portal_connection *slot = place(p.s, p.s->opened);
+      int runs = acted.runs;
+      join(p.s, 2, nobody, 1, 0);
+      p.s->drops = methods[i / 2];
+      since = sent;
+      a = portal_call(&p.v->core, p.key, methods[i / 2], PORTAL_NONE);
+      run();
+      all_gone = all_gone && p.v->closes == 1 && p.v->closed_with == PORTAL_GONE && !reply_to(p.v, p.key, a) && acted.runs == runs &&
+                 p.s->calls == !acts && !p.s->closes && !strcmp(said(since, p.s), "gone,") && // the ended frame, and the new visit's first one
+                 getFromState(slot, handle) != p.s->opened && !getFromState(slot, hosted) && getFromState(slot, count) == 1;
+    }
+    check("allow unexposes the name while @describe, another reserved name, a call or a call that it refuses is decided: the "
+          "visitor receives the ended frame with gone and nothing else",
+          all_gone);
+    acted.runs = 0; // these were bumps: part 7 counts what runs there
+    node *v = make("v"), *s = sensor(v, 50000, 0);
+    join(s, 2, nobody, 1, 0);
+    s->drops = "@enter";
+    since = sent;
+    portal_open(&v->core, "sensor", 1);
+    run();
+    check("allow unexposes the name while @enter is decided: the ended frame with gone, and no connection begins",
+          v->closes == 1 && v->closed_with == PORTAL_GONE && !v->entered && !strcmp(said(since, s), "gone,") && !held_on(s, 1, false));
   }
   {
     // Rule 11: a frame of a connection that the receiver does not know.
@@ -1438,14 +1607,14 @@ int main(void) {
     node *three = make("v"), *nobody = make("nobody");
     nobody->dead = true;
     join(three, 1, nobody, 1, 0);
-    uint32_t entering = portal_enter(&three->core, "sensor", 1);
+    uint32_t entering = portal_open(&three->core, "sensor", 1);
     run();
     arrive(three, raw, ending(PORTAL_WRITER(raw), portal_bytes_of("sensor"), id_in(three, entering), 9, "later"));
     check("a code that it does not know is read as failed, in a reply and in the ended frame",
           replied(two.v, two.key, asked, PORTAL_FAILED) && three->closes == 1 && three->closed_with == PORTAL_FAILED);
     taken = sent;
 
-    // Reserved names, which the core replies to itself.
+    // Reserved names, which the core replies to itself, except @describe into a visit.
     pair four = bumped();
     int handed = four.s->calls;
     uint32_t ping = portal_call(&four.v->core, four.key, "@ping", PORTAL_NONE);
@@ -1457,19 +1626,35 @@ int main(void) {
     check("@enter anywhere but at the beginning is replied to with failed", replied(four.v, four.key, enter_again, PORTAL_FAILED));
     check("@describe is replied to with what the name was exposed with",
           replied(four.v, four.key, describing, PORTAL_OK) && same_bytes(body_of(four.v, four.key, describing), sensor_description));
-    // A host in C does not call a reserved name on its visitor (portal_call returns 0), so the host's call is
-    // written by hand, and the visitor's frame back carries the reply.
+    // The host calls @describe on its visitor twice: first the visitor's app replies with what it provides, then it
+    // provides nothing, and fails the call with unknown as it fails every call it does not know.
+    uint8_t provided[48];
+    portal_bytes visiting = described(PORTAL_WRITER(provided), NULL, "a visitor");
+    four.v->provides = visiting;
+    uint32_t asked_about = portal_call(&four.s->core, four.s->opened, "@describe", PORTAL_NONE);
+    run();
+    four.v->provides = PORTAL_NONE;
+    int told = four.v->calls;
+    uint32_t asked_again = portal_call(&four.s->core, four.s->opened, "@describe", PORTAL_NONE);
+    run();
+    check("a host calls @describe on its visitor: the visitor's app receives it as PORTAL_CALL and replies with what it "
+          "provides, and the host receives that reply",
+          asked_about && replied(four.s, four.s->opened, asked_about, PORTAL_OK) &&
+            same_bytes(body_of(four.s, four.s->opened, asked_about), visiting));
+    check("a visitor's app that fails @describe with unknown: the host receives unknown",
+          asked_again && replied(four.s, four.s->opened, asked_again, PORTAL_UNKNOWN) && four.v->calls == told + 1);
+    // A host in C calls no other reserved name on its visitor (portal_call returns 0), so the host's call is written
+    // by hand, and the visitor's frame back carries the reply.
     uint8_t frame_in[128], call_in[32];
     uint32_t reserved_at = getFromState(place(four.s, four.s->opened), next);
     size_t in_length = written(PORTAL_WRITER(frame_in), portal_bytes_of("sensor"), id_in(four.v, four.key),
-                               getFromState(place(four.v, four.key), next) - 1, 1, (portal_bytes[]){ calling(PORTAL_WRITER(call_in), reserved_at, "@describe") });
-    since = sent;
+                               getFromState(place(four.v, four.key), next) - 1, 1, (portal_bytes[]){ calling(PORTAL_WRITER(call_in), reserved_at, "@ping") });
+    since = sent, told = four.v->calls;
     arrive(four.v, frame_in, in_length);
     portal_flush(&four.v->core);
     entry back = entry_of(from_since(since, four.v), 0);
-    check("a visitor replies to @describe with unknown",
-          !portal_call(&four.s->core, four.s->opened, "@describe", PORTAL_NONE) && back.reply == reserved_at && back.code == PORTAL_UNKNOWN &&
-            four.v->calls == 0);
+    check("a visitor's core replies to another reserved name itself, with unknown, and its app receives no PORTAL_CALL",
+          back.reply == reserved_at && back.code == PORTAL_UNKNOWN && four.v->calls == told);
     taken = sent; // the reply to a call that its host never made goes no further
   }
   {
@@ -1526,9 +1711,9 @@ int main(void) {
   }
   {
     // Rule 17: two calls for the app in one frame, each getting a reply as large as a frame holds. The host
-    // accepts the second once the reply to the first is acknowledged, so each reply finds space.
+    // accepts the second once the reply to the first is acknowledged, so each reply finds room.
     node *v = make("v"), *s = sensor(v, 50000, 0);
-    uint32_t key = portal_enter(&v->core, "sensor", 1);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
     run();
     a = portal_call(&v->core, key, "fill", PORTAL_NONE);
     b = portal_call(&v->core, key, "fill", PORTAL_NONE);
@@ -1556,12 +1741,16 @@ int main(void) {
     run();
     check("two calls that cross both end: the visitor takes the host's call while its own waits",
           crossed && as_uint(body_of(v, key, a)) == 1 && says(s, s->opened, b, "v") && s->bumps == 1);
-    check("a host does not call a reserved name on its visitor: portal_call answers 0",
-          !portal_call(&s->core, s->opened, "@describe", PORTAL_NONE));
+    check("a host calls no reserved name other than @describe on its visitor: portal_call returns 0 for @ping and for @enter",
+          !portal_call(&s->core, s->opened, "@ping", PORTAL_NONE) && !portal_call(&s->core, s->opened, "@enter", PORTAL_NONE));
+    check("portal_call returns 0 for an empty action name, for a visitor and for a host, and queues nothing",
+          !portal_call(&v->core, key, "", PORTAL_NONE) && !portal_call(&s->core, s->opened, "", PORTAL_NONE) &&
+            !getFromState(place(v, key), count) && !getFromState(place(s, s->opened), count));
   }
   {
-    // Rule 18, and the core's only clock: unacknowledged entries are resent at each portal_tick,
-    // also after PORTAL_QUIET_TICKS of them with nothing from the visitor, and again once it is heard from.
+    // Rule 18, and the core's only clock: unacknowledged entries are resent at each portal_tick, also after
+    // PORTAL_QUIET_TICKS of them with nothing from the visitor, and again once it is heard from. The frame with which the
+    // visitor is heard from, a duplicate, makes the host send nothing.
     pair p = bumped();
     a = portal_call(&p.v->core, p.key, "bump", PORTAL_NONE);
     portal_flush(&p.v->core);
@@ -1571,14 +1760,114 @@ int main(void) {
     for (int i = 0; i < PORTAL_QUIET_TICKS + 3; i++) portal_tick(&p.s->core), run();
     size_t again = count_since(since, p.s);
     p.v->dead = false;
-    quiet = p.s, lose = from_quiet; // the visitor is heard from, and the reply that its frame brings out is lost too
+    since = sent;
     portal_tick(&p.v->core);
     run();
-    bool lost = !reply_to(p.v, p.key, a);
+    bool waits = !count_since(since, p.s) && !reply_to(p.v, p.key, a);
     portal_tick(&p.s->core);
     run();
     check("an answer that is not confirmed is said again at every portal_tick, also to a quiet visitor (rule 18)",
-          again == PORTAL_QUIET_TICKS + 3 && lost && replied(p.v, p.key, a, PORTAL_OK) && p.s->bumps == 2);
+          again == PORTAL_QUIET_TICKS + 3 && waits && replied(p.v, p.key, a, PORTAL_OK) && p.s->bumps == 2);
+  }
+  {
+    // Rule 18: one frame of an exchange is lost, of each kind. The exchange is complete after a portal_tick on both sides:
+    // the call ran once, the visitor received one reply, and no entry waits to be acknowledged.
+    static const struct {
+      const char *name;
+      bool (*loses)(const packet *);
+    } losses[] = { { "the frame with a call is lost: the exchange is complete after a portal_tick", with_call },
+                   { "the frame with a reply is lost: the exchange is complete after a portal_tick", with_reply },
+                   { "the frame with only a sync is lost: the exchange is complete after a portal_tick", with_sync } };
+    for (size_t i = 0; i < sizeof losses / sizeof *losses; i++) {
+      pair p = bumped();
+      const portal_connection *visits = place(p.v, p.key), *hosts = place(p.s, p.s->opened);
+      int replies = p.v->reply_count;
+      lose = losses[i].loses;
+      a = portal_call(&p.v->core, p.key, "bump", PORTAL_NONE);
+      run();
+      bool incomplete = !lose && (getFromState(visits, count) || getFromState(hosts, count));
+      portal_tick(&p.v->core), portal_tick(&p.s->core);
+      run();
+      check(losses[i].name, incomplete && p.s->bumps == 2 && replied(p.v, p.key, a, PORTAL_OK) && p.v->reply_count == replies + 1 &&
+                              !getFromState(visits, count) && !getFromState(hosts, count));
+    }
+  }
+  {
+    // Calls made back to back: each is made when the reply to the one before it has arrived, while the frame that
+    // acknowledges that reply is still on the wire. Three frames are sent for each call: the call, its reply, and the frame
+    // that acknowledges the reply.
+    pair p = bumped();
+    int made = 0;
+    for (frames = 0; made < 3000 && frames <= 3 * 3000; made++) {
+      a = portal_call(&p.v->core, p.key, "bump", PORTAL_NONE);
+      portal_flush(&p.v->core);
+      while (taken < sent && frames <= 3 * 3000 && !reply_to(p.v, p.key, a)) {
+        pass(&wire[taken++ % 128]);
+        portal_flush(&p.v->core), portal_flush(&p.s->core);
+      }
+    }
+    run();
+    check("3,000 calls made back to back: three frames are sent for each", made == 3000 && frames == 3 * 3000 && p.s->bumps == 3001);
+    printf("      (%d calls, %zu frames)\n", made, frames);
+  }
+  {
+    // Rule 19, for a visitor. It has entered, and one of its calls has no reply yet. Then another sender, who knows both
+    // ids, sends it a call, a reply to its call, a sync above its last index, and the ended frame. After that, the host sends
+    // the first and the last of these. 0 is a sender that the ether does not identify.
+    static const struct {
+      uint32_t host, other;
+    } senders[] = { { 5, 6 }, { 5, 0 }, { 0, 6 } };
+    portal_bytes name = portal_bytes_of("sensor");
+    bool dropped = true, accepted = true, reported = true;
+    for (size_t i = 0; i < sizeof senders / sizeof *senders; i++) {
+      uint32_t who = senders[i].host, other = senders[i].other;
+      node *v = make("v"), *s = sensor(v, 50000, 0);
+      s->links[1].who = who;
+      uint32_t key = portal_open(&v->core, "sensor", 1);
+      a = portal_call(&v->core, key, "hang", PORTAL_NONE);
+      run();
+      bool opened = v->entered == 1 && v->who == who;
+      uint8_t before[sizeof(portal_connection)], both[128], beyond[64], ended[64];
+      portal_bytes id = id_in(v, key);
+      size_t length = written(PORTAL_WRITER(both), name, id, a, 2,
+                              (portal_bytes[]){ calling(PORTAL_WRITER(e1), 50001, "hang"), replying(PORTAL_WRITER(e2), 50002, a, PORTAL_OK, PORTAL_NONE) });
+      size_t over = ending(PORTAL_WRITER(ended), name, id, PORTAL_GONE, "left");
+      memcpy(before, place(v, key), sizeof before);
+      inject(NULL, v, 1, other, both, length);
+      inject(NULL, v, 1, other, beyond, written(PORTAL_WRITER(beyond), name, id, a + 1, 0, NULL));
+      inject(NULL, v, 1, other, ended, over);
+      since = sent;
+      hand();
+      portal_flush(&v->core);
+      dropped = dropped && !v->calls && !reply_to(v, key, a) && !v->closes && !memcmp(before, place(v, key), sizeof before) && !count_since(since, v);
+      inject(NULL, v, 1, who, both, length);
+      hand();
+      accepted = accepted && v->calls == 1 && replied(v, key, a, PORTAL_OK);
+      opened = opened && v->who == who;
+      inject(NULL, v, 1, who, ended, over);
+      hand();
+      accepted = accepted && v->closes == 1 && v->closed_with == PORTAL_GONE;
+      reported = reported && opened && v->who == who;
+    }
+    check("another sender with the right ids cannot call a visitor, reply to its call, or end its visit: its frames change nothing and get no "
+          "response",
+          dropped);
+    check("the same frames from the host itself are accepted: the visit goes on", accepted);
+    check("the events of a visit report the sender of the reply to @enter", reported);
+
+    // The limit of the rule: until it has the reply to `@enter`, a visitor accepts one from any sender.
+    node *v = make("v"), *s = sensor(v, 50000, 0);
+    s->links[1].who = 5;
+    uint32_t key = portal_open(&v->core, "sensor", 1);
+    portal_flush(&v->core);
+    hand();
+    inject(NULL, v, 1, 6, raw,
+           written(PORTAL_WRITER(raw), name, id_in(v, key), 1, 1, (portal_bytes[]){ replying(PORTAL_WRITER(e1), 700, 1, PORTAL_OK, PORTAL_NONE) }));
+    hand();
+    bool entered = v->entered == 1 && v->who == 6;
+    run(); // the frames of the host, which are dropped then
+    check("until it has the reply to @enter, a visitor accepts one from any sender, and then drops the frames of the host",
+          entered && !v->closes && getFromState(place(v, key), sync) == 700);
   }
   {
     // Nothing is kept between two pieces of a frame. The app ends a connection while its frame is
@@ -1622,7 +1911,7 @@ int main(void) {
   for (int i = 0; i < PORTAL_MAX_CONNECTIONS + 2; i++) // first frames from visitors that never come back
     arrive(door, raw,
            written(PORTAL_WRITER(raw), portal_bytes_of(knocks[i % 8]), portal_bytes_of("door"), 0, 1, (portal_bytes[]){ calling(PORTAL_WRITER(e1), 1, "@enter") }));
-  a = portal_enter(&last_in->core, "door", 1);
+  a = portal_open(&last_in->core, "door", 1);
   portal_flush(&last_in->core);
   hand(); // the new visitor's first frame arrives while no slot is free
   b = portal_call(&last_in->core, a, "price", PORTAL_NONE);
@@ -1635,9 +1924,9 @@ int main(void) {
   static char wide[WIDE], huge[PORTAL_QUEUE_SIZE + 40], tall[PORTAL_QUEUE_SIZE - 16];
   answering(wide, sizeof wide), answering(huge, sizeof huge), answering(tall, sizeof tall);
   portal_expose(&door->core, "wide", wide, PORTAL_NO_ACTIONS, NULL);
-  portal_leave(&last_in->core, a);
+  portal_close(&last_in->core, a);
   run();
-  a = portal_enter(&last_in->core, "wide", 1);
+  a = portal_open(&last_in->core, "wide", 1);
   for (oldest = last = 0, b = 0; b < ASKED; b++) {
     last = portal_call(&last_in->core, a, "@describe", PORTAL_NONE);
     oldest = oldest ? oldest : last;
@@ -1647,14 +1936,18 @@ int main(void) {
   for (all = true, b = oldest; b <= last; b++) all = all && replied(last_in, a, b, PORTAL_OK) && body_of(last_in, a, b).length == WIDE;
   check("answers of the core that have no room yet are given later, each once", all && last == oldest + ASKED - 1 && frames > 4);
   printf("      (%d describes of %d bytes each, into a queue of %d)\n", ASKED, WIDE, PORTAL_QUEUE_SIZE);
-  portal_expose(&door->core, "wide", huge, PORTAL_NO_ACTIONS, NULL);
-  b = portal_call(&last_in->core, a, "@describe", PORTAL_NONE);
-  run();
-  portal_expose(&door->core, "wide", tall, PORTAL_NO_ACTIONS, NULL);
-  c = portal_call(&last_in->core, a, "@describe", PORTAL_NONE);
-  run();
-  check("an answer that can never fit is failed: larger than the queue, or than any frame",
-        replied(last_in, a, b, PORTAL_FAILED) && replied(last_in, a, c, PORTAL_FAILED));
+  const char *const never[] = { huge, tall };
+  all = true;
+  for (int i = 0; i < 2; i++) {
+    portal_unexpose(&door->core, "wide");
+    portal_expose(&door->core, "wide", never[i], PORTAL_NO_ACTIONS, NULL);
+    run(); // the visit has ended
+    a = portal_open(&last_in->core, "wide", 1);
+    b = portal_call(&last_in->core, a, "@describe", PORTAL_NONE);
+    run();
+    all = all && replied(last_in, a, b, PORTAL_FAILED);
+  }
+  check("an answer that can never fit is failed: larger than the queue, or than any frame", all);
 
   // Every frame of this run again, truncated at each length and with each bit of its start flipped.
   // The sanitizers stop the run if the core reads or writes outside the memory it was given.
@@ -1686,7 +1979,7 @@ int main(void) {
   since = sent;
   for (size_t i = 0; i < sizeof not_ids / sizeof *not_ids; i++) {
     taken_up += portal_expose(&odd->core, not_ids[i], "odd", PORTAL_NO_ACTIONS, NULL);
-    taken_up += portal_enter(&odd->core, not_ids[i], 1) != 0;
+    taken_up += portal_open(&odd->core, not_ids[i], 1) != 0;
   }
   portal_flush(&odd->core);
   check("a name that is not an id is neither exposed nor entered: empty, of 37 characters, or with a space, a control "
@@ -1705,7 +1998,7 @@ int main(void) {
   setInState(&q->core, api, &airborne);
   join(p, 1, q, 1, 5);
   portal_expose(&q->core, "q", "a q", PORTAL_NO_ACTIONS, NULL);
-  p->opened = portal_enter(&p->core, "q", 1);
+  p->opened = portal_open(&p->core, "q", 1);
   portal_flush(&p->core);
   while (in_air) { // entering, with nothing lost
     flying k = air[0];
@@ -1756,7 +2049,7 @@ int main(void) {
   setInState(&keen->core, api, &limited);
   join(keen, 1, till, 1, 0);
   portal_expose(&till->core, "till", "a till", PORTAL_NO_ACTIONS, NULL);
-  uint32_t key = portal_enter(&keen->core, "till", 1); // `@enter` is waiting: one entry
+  uint32_t key = portal_open(&keen->core, "till", 1); // `@enter` is waiting: one entry
   a = portal_call(&keen->core, key, "price", PORTAL_NONE);
   b = portal_call(&keen->core, key, "price", PORTAL_NONE);
   c = portal_call(&keen->core, key, "price", PORTAL_NONE); // three are waiting: refused
@@ -1786,13 +2079,13 @@ int main(void) {
   join(guest, 1, gate, 1, 0);
   setInState(&gate->core, api, &closed);
   portal_expose(&gate->core, "gate", "a gate", PORTAL_NO_ACTIONS, NULL);
-  key = portal_enter(&guest->core, "gate", 1);
+  key = portal_open(&guest->core, "gate", 1);
   run();
   check("with no allow, @enter is answered with denied: the host keeps nothing, and its app is told nothing",
         guest->closes == 1 && guest->closed == key && guest->closed_with == PORTAL_DENIED && !gate->opens && !held_on(gate, 1, false) &&
           !gate->calls);
   setInState(&gate->core, api, &anyone);
-  key = portal_enter(&guest->core, "gate", 1);
+  key = portal_open(&guest->core, "gate", 1);
   a = portal_call(&guest->core, key, "price", PORTAL_NONE);
   run();
   bool let_in = gate->opens == 1 && guest->entered == 1 && as_uint(body_of(guest, key, a)) == 5;
@@ -1810,7 +2103,7 @@ int main(void) {
   node *user = make("user"), *teller = make("sensor"), *keeper = make("thermostat");
   join(user, 1, lamp, 1, 3);
   portal_expose(&lamp->core, "lamp", "a lamp", PORTAL_ACTIONS(lamp_actions), &acted);
-  key = portal_enter(&user->core, "lamp", 1);
+  key = portal_open(&user->core, "lamp", 1);
   a = portal_call(&user->core, key, "price", PORTAL_NONE);
   run();
   check("an action's value is the reply: it was handed the call and the pointer it was exposed with, and the app was told nothing",
@@ -1828,7 +2121,7 @@ int main(void) {
   a = portal_call(&user->core, key, "tally", PORTAL_NONE);
   run();
   bool unanswered = !reply_to(user, key, a);
-  portal_tick(&user->core); // the visitor resends the call
+  portal_tick(&user->core), portal_tick(&lamp->core); // the visitor resends the call, and the host its reply
   run();
   inject(kept.from, kept.to, kept.link, kept.who, kept.bytes, kept.length); // and the frame that first carried it arrives once more, late
   run();
@@ -1852,7 +2145,7 @@ int main(void) {
 
   int handed = lamp->calls, asked_back = user->calls;
   portal_expose(&lamp->core, "plain", "a plain one", PORTAL_NO_ACTIONS, NULL);
-  uint32_t plain = portal_enter(&user->core, "plain", 1);
+  uint32_t plain = portal_open(&user->core, "plain", 1);
   a = portal_call(&user->core, plain, "price", PORTAL_NONE);
   b = portal_call(&user->core, key, "greet", PORTAL_NONE);
   run();
@@ -1870,11 +2163,45 @@ int main(void) {
   check("an action with no function or no name, and a check that says no, refuse the expose: nothing is listened for",
         refused && !keeper->hearing);
 
-  // The reply to @describe for the sensor and for what the env library exposes,
-  // with its type "env", packed by hand, key by key.
+  static const portal_action empty[] = { { "price", pricing }, { "", pricing } }, reserved[] = { { "price", pricing }, { "@price", pricing } };
+  check("portal_expose returns false for an action whose name is empty or starts with @, and nothing is listened for",
+        !portal_expose(&keeper->core, "empty", "an empty one", PORTAL_ACTIONS(empty), NULL) &&
+          !portal_expose(&keeper->core, "reserved", "a reserved one", PORTAL_ACTIONS(reserved), NULL) && !keeper->hearing);
+
+  {
+    // A name is exposed once: a second portal_expose of it changes nothing. To replace what is exposed, the app unexposes the
+    // name first.
+    pair p = bumped();
+    static uint8_t before[sizeof(portals_core)];
+    int runs = acted.runs, twice = unheard; // `unheard` counts an id that is listened for twice
+    memcpy(before, &p.s->core, sizeof before);
+    since = sent;
+    bool again = portal_expose(&p.s->core, "sensor", "another gauge", PORTAL_ACTIONS(sensor_actions), &acted);
+    bool same = !memcmp(before, &p.s->core, sizeof before) && p.s->hearing == 1 && unheard == twice && sent == since;
+    a = portal_call(&p.v->core, p.key, "bump", PORTAL_NONE);
+    b = portal_call(&p.v->core, p.key, "@describe", PORTAL_NONE);
+    run();
+    check("portal_expose returns false for a name that is already exposed, and changes nothing: its visitor stays, and gets what was "
+          "exposed first",
+          !again && same && as_uint(body_of(p.v, p.key, a)) == 2 && acted.runs == runs && same_bytes(body_of(p.v, p.key, b), sensor_description));
+
+    portal_unexpose(&p.s->core, "sensor");
+    run();
+    bool ended = p.v->closes == 1 && p.v->closed == p.key && p.v->closed_with == PORTAL_GONE && !p.s->closes;
+    again = portal_expose(&p.s->core, "sensor", "another gauge", PORTAL_ACTIONS(sensor_actions), &acted);
+    uint32_t inside = portal_open(&p.v->core, "sensor", 1);
+    a = portal_call(&p.v->core, inside, "bump", PORTAL_NONE);
+    run();
+    check("after portal_unexpose, which ends the visit with gone and no event for the host, the name is exposed with something else, and "
+          "the visitor enters again",
+          ended && again && as_uint(body_of(p.v, inside, a)) == 5 && acted.runs == runs + 1 && p.s->bumps == 2);
+  }
+
+  // The reply to @describe for the sensor and for what the space library exposes,
+  // with its type "space", packed by hand, key by key.
   static const char *const sensor_said[] = { "id", "sensor", "description", "a sensor", "actions" };
   static const char *const sensor_names[] = { "read", "echo", "ask", "bump", "close" };
-  static const char *const typed_said[] = { "id", "thermostat", "description", "a thermostat", "type", "env", "actions" };
+  static const char *const typed_said[] = { "id", "thermostat", "description", "a thermostat", "type", "space", "actions" };
   uint8_t sensor_room[96], typed_room[96];
   portal_writer ws = PORTAL_WRITER(sensor_room), wt = PORTAL_WRITER(typed_room);
   portal_write(&ws, PORTAL_MAP, 3);
@@ -1885,9 +2212,9 @@ int main(void) {
   for (size_t i = 0; i < 7; i++) portal_write_text(&wt, typed_said[i]);
   portal_write(&wt, PORTAL_MAP, 0);
   portal_expose(&teller->core, "sensor", "a sensor", PORTAL_ACTIONS(sensor_actions), NULL);
-  portal_expose(&keeper->core, "thermostat", "a thermostat", (portal_actions){ "env", lamp_actions, 4, NULL }, NULL);
+  portal_expose(&keeper->core, "thermostat", "a thermostat", (portal_actions){ "space", lamp_actions, 4, NULL }, NULL);
   check("@describe without a type lists the actions by name, and with one says it and lists none: byte for byte, the test "
-        "sensor's and the env library's as packed by hand",
+        "sensor's and the space library's as packed by hand",
         same_bytes(describing(teller, "sensor"), portal_written(&ws)) && same_bytes(describing(keeper, "thermostat"), portal_written(&wt)));
   portal_unexpose(&teller->core, "sensor");
   portal_expose(&teller->core, "bare", NULL, PORTAL_NO_ACTIONS, NULL);
@@ -1899,9 +2226,37 @@ int main(void) {
   check("an action that calls back until little room is left, and then answers with more than that room: the call ends failed",
         replied(user, key, a, PORTAL_FAILED) && !body_of(user, key, a).length && user->steps > 1);
   {
+    // An action that fills the queue of its caller's connection, with indexes of five bytes, the longest ones. The size of
+    // its payload changes how many bytes are left. The call before it was left for later: the action ends that one, or the
+    // app does if the reply found no room.
+    uint32_t inside = portal_open(&user->core, "lamp", 1);
+    run();
+    portal_connection *asks = place(user, inside), *hosts = place(lamp, lamp->opened);
+    setInState(asks, next, 4000000000u), setInState(hosts, sync, 3999999999u);
+    setInState(hosts, next, 4000000000u), setInState(asks, sync, 3999999999u);
+    bool once = true;
+    int values = 0, failures = 0;
+    for (size_t size = 0; size < 24; size++) {
+      a = portal_call(&user->core, inside, "later", PORTAL_NONE);
+      run();
+      int replies = user->reply_count;
+      b = portal_call(&user->core, inside, "flood", (portal_bytes){ plenty, size });
+      run();
+      values += as_uint(body_of(user, inside, b)) == 5, failures += replied(user, inside, b, PORTAL_FAILED);
+      once = once && (ended_later || portal_reply(&lamp->core, &acted.later, PORTAL_NONE));
+      run();
+      once = once && replied(user, inside, a, PORTAL_OK) && user->reply_count == replies + 2;
+    }
+    check("an action that calls back until no call fits, and ends an earlier call: its own call gets one reply however many "
+          "bytes are left, its value or failed",
+          once && values && failures && values + failures == 24);
+    portal_close(&user->core, inside);
+    run();
+  }
+  {
     // The lamp's connection has used every index below 4294967295: the reply to the visitor's call gets that one, and
     // the reply to the next would need a larger one.
-    uint32_t topped = portal_enter(&user->core, "lamp", 1);
+    uint32_t topped = portal_open(&user->core, "lamp", 1);
     run();
     setInState(place(lamp, lamp->opened), next, 4294967295u);
     setInState(place(user, topped), sync, 4294967294u);
@@ -1921,14 +2276,63 @@ int main(void) {
     node *twin = make("lamp");
     join(lamp, 2, twin, 1, 0);
     portal_expose(&twin->core, "lamp", "another lamp", PORTAL_NO_ACTIONS, NULL);
-    uint32_t across = portal_enter(&lamp->core, "lamp", 2);
+    uint32_t across = portal_open(&lamp->core, "lamp", 2);
     run();
     int runs = acted.runs, handled = lamp->calls;
+    uint8_t provided[48];
+    lamp->provides = described(PORTAL_WRITER(provided), NULL, "a visitor");
     a = portal_call(&twin->core, twin->opened, "price", PORTAL_NONE);
+    b = portal_call(&twin->core, twin->opened, "@describe", PORTAL_NONE);
     run();
     check("a node that exposes a name with actions and visits the same name on another node: a call of that host into the "
-          "visit comes to its program as PORTAL_CALL, and no action runs",
-          across && as_uint(body_of(twin, twin->opened, a)) == 5 && acted.runs == runs && lamp->calls == handled + 1);
+          "visit, @describe included, comes to its program as PORTAL_CALL, and no action runs",
+          across && as_uint(body_of(twin, twin->opened, a)) == 5 && same_bytes(body_of(twin, twin->opened, b), lamp->provides) &&
+            acted.runs == runs && lamp->calls == handled + 2);
+    lamp->provides = PORTAL_NONE;
+  }
+  {
+    // A host whose frames have more and more room for entries, from none. A visitor gets the ended frame with failed for
+    // as long as the reply to `@enter` fits in no frame, and the host holds nothing for it. Then it enters.
+    static portal_api narrow;
+    narrow = wired, narrow.pack = padded;
+    node *cell = make("cell"), *caller = make("caller");
+    setInState(&cell->core, api, &narrow);
+    join(caller, 1, cell, 1, 0);
+    cell->starts[0] = 50000;
+    portal_expose(&cell->core, "cell", "a cell", PORTAL_ACTIONS(lamp_actions), NULL);
+    bool rejected = true;
+    int rejections = 0;
+    uint32_t inside = 0;
+    for (padding = PORTAL_FRAME_SIZE - 1; padding && !caller->entered; padding -= !caller->entered) {
+      cell->started = 0, caller->closed_with = PORTAL_OK;
+      inside = portal_open(&caller->core, "cell", 1);
+      run();
+      if (caller->entered) continue;
+      rejected = rejected && caller->closed_with == PORTAL_FAILED && !held_on(cell, 1, false);
+      rejections++;
+    }
+    check("a visitor whose reply to @enter fits in no frame gets the ended frame with failed, and nothing is kept",
+          rejected && rejections > 1 && caller->entered == 1 && held_on(cell, 1, false) == 1);
+
+    // The reply to `@enter` just fits. A reply with a value does not, so it is failed, until the call's index takes one
+    // byte more, at 24: then no reply fits, and the connection ends. An action, the core and the app reply in turn.
+    static const char *const replied_by[] = { "price", "@ping", "nothing" };
+    bool each = true;
+    for (int i = 0; i < 3; i++) {
+      int made = 0, replies = caller->reply_count, over = caller->closes;
+      if (i) { // the visitor enters again
+        portal_unexpose(&cell->core, "cell");
+        portal_expose(&cell->core, "cell", "a cell", PORTAL_NO_ACTIONS, NULL);
+        cell->started = 0;
+        inside = portal_open(&caller->core, "cell", 1);
+      }
+      for (; caller->closes == over && made < 100; made++) portal_call(&caller->core, inside, replied_by[i], PORTAL_NONE), run();
+      each = each && made == 23 && caller->reply_count == replies + 22 && caller->closed == inside && caller->closed_with == PORTAL_FAILED &&
+             !held_on(cell, 1, false);
+    }
+    check("a reply that fits in no frame, not even failed: the connection ends with failed, and every call before it got one reply. "
+          "The host's app is notified, except when it gave that reply itself",
+          each && cell->closes == 2);
   }
 
   // ── 8. The application's replies, a link that has ended, and values ──
@@ -1968,7 +2372,7 @@ int main(void) {
     join(here, 1, hub, 1, 0);
     join(there, 1, hub, 2, 0);
     portal_expose(&hub->core, "hub", "a hub", PORTAL_NO_ACTIONS, NULL);
-    uint32_t once = portal_enter(&here->core, "hub", 1), twice = portal_enter(&here->core, "hub", 1), apart = portal_enter(&there->core, "hub", 1);
+    uint32_t once = portal_open(&here->core, "hub", 1), twice = portal_open(&here->core, "hub", 1), apart = portal_open(&there->core, "hub", 1);
     run();
     since = sent;
     told_count = 0;
@@ -1986,7 +2390,7 @@ int main(void) {
     // of, it enters "hub" again on link 1.
     join(here, 2, there, 2, 0);
     portal_expose(&there->core, "there", "a there", PORTAL_NO_ACTIONS, NULL);
-    uint32_t beside = portal_enter(&here->core, "there", 2);
+    uint32_t beside = portal_open(&here->core, "there", 2);
     run();
     since = sent;
     told_count = 0;

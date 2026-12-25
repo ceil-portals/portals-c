@@ -8,15 +8,17 @@
 //
 //   A connection frame    {"from":…,"to":…,"sync":…,"queue":[entry,…]}       [0, from, to, sync, [entry, ...]]
 //   The ended frame       {"from":…,"to":…,"error":{"code":…,"message":…}}   [3, from, to, code, message?]
+//   A frame of            {"v":…,"from":…,"to":…,…}                          [OTHER_VERSION, from, to]
+//     another version
 //   An entry that calls   {"index":…,"call":…,"payload":…}                    [index, name, payload?]
 //   An entry that replies {"index":…,"reply":…,"payload":…}                   [index, reply, 0, payload?]
 //                      or {"index":…,"reply":…,"error":{"code":…,"message":…}} [index, reply, code, message?]
 //
 // A code is a string in text and a number in bytes: denied 1, unknown 2, failed 3, gone 4, timeout 5. What counts is
-// whether a key is present, not what its value is: "queue": null is a connection frame whose queue cannot be read, and
-// "payload": null is the payload null. `sync`, `index` and `reply` are integers from 0 to 4294967295 in any notation
-// (1, 1.0, 1e0), parsed the same way as a number in a value. 0 is passed through, and the core decides what to do with
-// it.
+// whether a key is present, not what its value is: "queue": null is a connection frame whose queue cannot be read,
+// "payload": null is the payload null, and "v": null is the key of a frame of another version. Of such a frame, only the
+// two ids are read. `sync`, `index` and `reply` are integers from 0 to 4294967295 in any notation (1, 1.0, 1e0), parsed
+// the same way as a number in a value. 0 is passed through, and the core decides what to do with it.
 //
 // A PART THAT CANNOT BE READ
 //
@@ -84,6 +86,7 @@
 enum { READ_DEPTH = PORTAL_JSON_DEPTH > 512 ? 2 * PORTAL_JSON_DEPTH : 1024, VALUE_DEPTH = PORTAL_JSON_DEPTH };
 typedef char portal_json_depth[PORTAL_JSON_DEPTH >= 2 && PORTAL_JSON_DEPTH <= 16384 ? 1 : -1];
 enum { CBOR_NULL = 0xf6, NO_VALUE = 0xff };   // CBOR null marks a part that cannot be read, and FF a payload that cannot be converted
+enum { OTHER_VERSION = 9 };                   // the first item of a frame of another version: the core reads any number except 0 and 3 as one
 
 // `double` must be IEEE 754 binary64, and `float` binary32: otherwise this line fails to compile.
 typedef char binary64[sizeof(double) == 8 && sizeof(float) == 4 && DBL_MANT_DIG == 53 && FLT_MANT_DIG == 24 ? 1 : -1];
@@ -573,24 +576,34 @@ static void entry_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
   else if (payload) payload_in(w, payload, end);
 }
 
+// Writes the start of a frame, which is a list of this many items: [which, from, to, ...].
+static void start_in(portal_writer *w, uint32_t items, uint32_t which, const portal_bytes ids[2]) {
+  head(w, PORTAL_LIST, items);
+  head(w, PORTAL_UINT, which);
+  for (size_t i = 0; i < 2; i++) {
+    head(w, PORTAL_TEXT, ids[i].length);
+    put(w, ids[i].at, ids[i].length);
+  }
+}
+
 bool portal_json_to_frame(portal_bytes text, portal_writer *frame) {
-  static const char *const keys[] = { "from", "to", "sync", "queue", "error" };
-  const uint8_t *at = text.at, *end = at ? at + text.length : NULL, *found[5], *message = NULL;
+  static const char *const keys[] = { "from", "to", "sync", "queue", "error", "v" };
+  const uint8_t *at = text.at, *end = at ? at + text.length : NULL, *found[6], *message = NULL;
   uint8_t from[36], to[36];
   if (!at || !is_json(at, end) || *(at = skip_whitespace(at, end)) != '{') return false;
-  find_members(at, end, keys, 5, found);
+  find_members(at, end, keys, 6, found);
   portal_bytes ids[2] = { { from, found[0] ? decode_string(found[0], end, from, sizeof from) : 0 },
                           { to, found[1] ? decode_string(found[1], end, to, sizeof to) : 0 } };
-  if (!portal_is_id(ids[0]) || !portal_is_id(ids[1]) || !found[3] == !found[4]) return false; // rule 13
+  if (!portal_is_id(ids[0]) || !portal_is_id(ids[1])) return false; // rule 13
+  if (found[5]) { // the key `v`: nothing else in a frame of another version is read (rule 20)
+    start_in(frame, 3, OTHER_VERSION, ids);
+    return true;
+  }
   const uint8_t *sync = found[2], *queue = found[3], *error = found[4];
+  if (!queue == !error) return false; // rule 13
   uint32_t code = error ? code_of(error, end, &message) : 0, number = 0;
   bool synced = !error && read_uint32(sync, end, &number);
-  head(frame, PORTAL_LIST, error ? (code ? 4 + (message != NULL) : 4) : synced ? 5 : 4);
-  head(frame, PORTAL_UINT, error ? 3 : 0);
-  for (size_t i = 0; i < 2; i++) {
-    head(frame, PORTAL_TEXT, ids[i].length);
-    put(frame, ids[i].at, ids[i].length);
-  }
+  start_in(frame, error ? (code ? 4 + (message != NULL) : 4) : synced ? 5 : 4, error ? 3 : 0, ids);
   if (error) { // [3, from, to, code, message?]: an error that cannot be read still ends the connection
     if (!code) put_null(frame);
     else head(frame, PORTAL_UINT, code);
@@ -826,7 +839,7 @@ bool portal_frame_to_json(portal_bytes frame, portal_writer *text) {
     return true;
   }
   uint32_t count = piece.count, entries = 0;
-  if (!piece.whole) return false;
+  if (!piece.whole) return false; // also a frame of another version
   put_text(text, ",\"sync\":");
   digits_out(text, piece.sync, false);
   put_text(text, ",\"queue\":[");

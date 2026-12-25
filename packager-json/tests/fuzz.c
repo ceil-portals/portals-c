@@ -16,6 +16,18 @@ typedef struct {
   size_t bound;                                         // the most bytes of a result for each byte of the input
 } conversion;
 
+// Writes the text of a test case. The packager writes none for a frame of another version, so this writes it, with the
+// key `v` and the two ids.
+static bool as_text(portal_bytes frame, portal_writer *text) {
+  portal_reader r = portal_reader_of(frame);
+  portal_piece piece = { 0 };
+  if (!portal_cbor_unpack(&r, &piece, NULL) || piece.kind != PORTAL_PIECE_OTHER_VERSION) return portal_frame_to_json(frame, text);
+  portal_write_packed(text, portal_bytes_of("{\"v\":2,\"from\":\"")), portal_write_packed(text, piece.from);
+  portal_write_packed(text, portal_bytes_of("\",\"to\":\"")), portal_write_packed(text, piece.to);
+  portal_write_packed(text, portal_bytes_of("\"}"));
+  return true;
+}
+
 static bool converts(portal_bytes from, const void *context) {
   static uint8_t rooms[2][1 << 20];
   const conversion *c = context;
@@ -33,7 +45,7 @@ static bool converts(portal_bytes from, const void *context) {
     portal_reader r = { bytes, bytes + counted.length };
     portal_piece piece = { 0 };
     must(portal_cbor_unpack(&r, &piece, NULL), "the bytes converted from the text of a frame are a frame");
-    bool whole = piece.whole;
+    bool whole = piece.whole || piece.kind == PORTAL_PIECE_OTHER_VERSION; // which is converted to its ids, and nothing else
     while (portal_cbor_unpack(&r, &piece, NULL)) {
       portal_writer text = { NULL, 0, 0 };
       must(!piece.whole || piece.code || !piece.body.at || portal_value_to_json(piece.body, &text) || (piece.body.length == 1 && *piece.body.at == 0xff),
@@ -51,7 +63,7 @@ static bool converts(portal_bytes from, const void *context) {
 }
 
 const reader readers[] = {
-  { "portal_json_to_frame", converts, &(const conversion){ portal_json_to_frame, portal_frame_to_json, PORTAL_JSON_FRAME_SIZE(1) }, portal_frame_to_json, NULL },
+  { "portal_json_to_frame", converts, &(const conversion){ portal_json_to_frame, portal_frame_to_json, PORTAL_JSON_FRAME_SIZE(1) }, as_text, NULL },
   { "portal_json_to_value", converts, &(const conversion){ portal_json_to_value, portal_value_to_json, PORTAL_JSON_FRAME_SIZE(1) }, portal_frame_to_json, NULL },
   { "portal_frame_to_json", converts, &(const conversion){ portal_frame_to_json, portal_json_to_frame, PORTAL_JSON_TEXT_SIZE(1) }, NULL, NULL },
   { "portal_value_to_json", converts, &(const conversion){ portal_value_to_json, portal_json_to_value, PORTAL_JSON_TEXT_SIZE(1) }, NULL, NULL },

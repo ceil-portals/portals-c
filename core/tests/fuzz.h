@@ -145,15 +145,16 @@ static void add_frame(const char *hex, size_t digits) {
   for (unsigned byte; digits > 1 && sscanf(hex, "%2x", &byte) == 1; hex += 2, digits -= 2) bytes[used++] = (uint8_t)byte;
 }
 
-// Reads the frames of the paradigm's test cases, the valid ones and those that must be dropped. Other lines are skipped:
-// core/tests/paradigm.c tests the format of the file.
+// Reads the frames of the paradigm's test cases: the valid ones, those of another version, and those that must be dropped.
+// Every other line is skipped: core/tests/paradigm.c tests the format of the file.
 static void read_frames(const char *path) {
   static char line[1 << 14];
   FILE *file = fopen(path, "rb");
   while (file && fgets(line, sizeof line, file)) {
     char kind[8];
     int from = 0, to = 0; // the hex
-    if (sscanf(line, "%7s %n%*[0-9a-f]%n", kind, &from, &to) != 1 || (strcmp(kind, "valid") && strcmp(kind, "drop"))) continue;
+    if (sscanf(line, "%7s %n%*[0-9a-f]%n", kind, &from, &to) != 1) continue;
+    if (strcmp(kind, "valid") && strcmp(kind, "other") && strcmp(kind, "drop")) continue;
     if (to > from) add_frame(line + from, (size_t)(to - from));
   }
   if (file) fclose(file);
@@ -164,7 +165,8 @@ static void read_frames(const char *path) {
 //   - a first frame and a later one whose entries have fewer items in their list than a call or a reply needs, and the
 //     missing ones behind the list: <[1], "@enter">, and <[3], "read">, <[3, 1], 0>, <[], 3, "read">;
 //   - a first frame whose payload has every kind of JSON value;
-//   - a value of 64 nested lists around a byte string, which would be an array on level 65 of a JSON text.
+//   - a value of 64 nested lists around a byte string, which would be an array on level 65 of a JSON text;
+//   - two frames of another version, from the visitor of the test cases and from its host.
 static const char *const more_cases[] = {
   "8500782433613161613665322d336665352d343032312d393532612d3938643831326638633333386673656e736f720081",
   "8500782433613161613665322d336665352d343032312d393532612d3938643831326638633333386673656e736f7219a00281",
@@ -172,6 +174,8 @@ static const char *const more_cases[] = {
   "8500782433613161613665322d336665352d343032312d393532612d3938643831326638633333386673656e736f7219a00283478103647265616444820301004780036472656164",
   "85006261316673656e736f720081583183016640656e746572582688fb3ff8000000000000216ac3a9f09f9880225c0a01f5f4f6fb7e37e43c8800759ca1616b80",
   "818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181814100",
+  "8304782433613161613665322d336665352d343032312d393532612d3938643831326638633333386673656e736f72",
+  "83046673656e736f72782433613161613665322d336665352d343032312d393532612d393864383132663863333338",
 };
 
 int main(int argc, char **argv) {

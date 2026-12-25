@@ -31,8 +31,8 @@ struct ether {
   void (*send)(ether *e, uint32_t link, const uint8_t *frame, size_t length);
   // Checks the medium, waiting at most `wait_ms`, and passes on what arrived, with ether_receive and
   // ether_ended. An ether with a `listen` passes nothing on while nothing is listened for. One without passes on
-  // every frame that arrives, and the core responds to a frame it does not know with the ended frame and gone.
-  // Returns true if something arrived.
+  // every frame that arrives, and the core responds with the ended frame and gone to a connection frame of a
+  // connection it does not know. Returns true if something arrived.
   bool (*poll)(ether *e, int32_t wait_ms);
 
   // Set by the ether: this side can send only in the response to a frame that arrived, as a server over HTTP. Then the core

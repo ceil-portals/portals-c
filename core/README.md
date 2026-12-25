@@ -56,7 +56,9 @@ Every function in the table except `random` takes the core as its last argument.
 
 A core exposes actions under a name, and enters what other cores expose. A connection joins a visitor and a host, which is the core that exposes what the visitor entered. A link belongs to the medium, and one link can carry many connections.
 
-On a link that carries frames for this end only, the ether passes every frame on. On a medium shared with other ends, such as a bus, it passes on only the frames addressed to an id it was asked to listen for. The core responds with the ended frame to every frame of a connection it does not know, so the ether must keep all other frames out.
+On a link that carries frames for this end only, the ether passes every frame on. On a medium shared with other ends, such as a bus, it passes on only the frames addressed to an id it was asked to listen for. The core responds with the ended frame to every connection frame of a connection it does not know, so the ether must keep all other frames out.
+
+The core uses version 1 of the frames. A frame of another version ends its connection with `failed`. If the core does not know the connection, it responds with the ended frame and `failed` if the frame is addressed to a name that it exposes, and does not respond in any other case. So a visitor that uses another version is rejected with `failed`, and your `portal_open` into a host that uses another version ends with `PORTAL_CLOSE` and the code `PORTAL_FAILED`.
 
 Each frame that arrives is passed to the core whole, and read one event at a time:
 
@@ -86,7 +88,7 @@ A frame acknowledges what the core has accepted from the other side, and carries
 - It drops a frame that it cannot send, for example because the link does not exist or the medium refused it. The next frame of the connection carries the same calls and replies, and the core sends one after the next `portal_tick` at the latest.
 - It may replace a frame that is not sent yet with the next one of the same connection.
 
-The core sends the ended frame only once. If it does not arrive, the other side gets another one in response to its next frame.
+The core sends the ended frame only once. If it does not arrive, the other side gets another one in response to its next connection frame.
 
 The core responds to a frame that arrives if it accepts a call or a reply from it. Otherwise it responds only in four cases: the frame carries calls or replies while none of this side's own waits to be acknowledged, it comes from a visitor that has not received the reply to entering yet, or one of the two cases described in the next two paragraphs applies. Outside those last two cases, a frame that only acknowledges gets no response.
 
@@ -255,7 +257,7 @@ Measured with `make size` for a Cortex-M33, optimised for size (`-Os`).
 | 2 | 4 | 512 | 600 | 36 | 3,040 bytes |
 | 4 | 16 | 1024 | 1472 | 36 | 19,264 bytes |
 
-The code is 7,333 bytes: 5,823 for the core and 1,510 for the packager (6,737 with `-Oz`). The table is 100 bytes, in flash if it is const. The slot for a name the core exposes is 28 bytes. On the stack, an event takes 44 bytes, a piece 64, and an arrival, which holds a piece, 72. The buffer a frame arrives in belongs to the ether and is not counted.
+The code is 7,361 bytes: 5,847 for the core and 1,514 for the packager (6,765 with `-Oz`). The table is 100 bytes, in flash if it is const. The slot for a name the core exposes is 28 bytes. On the stack, an event takes 44 bytes, a piece 64, and an arrival, which holds a piece, 72. The buffer a frame arrives in belongs to the ether and is not counted.
 
 The library also builds without warnings for Cortex-M0+, Cortex-M4, big-endian ARM, arm64 and x86-64.
 

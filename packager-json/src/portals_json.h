@@ -67,16 +67,18 @@ extern "C" {
 
 // Unpacks a frame that arrived as JSON text: writes the same frame to `frame`, as the bytes that the core reads.
 // Returns false if the text is not a frame: it is not JSON, it is not an object, its `from` or its `to` is not an id,
-// or it does not have exactly one of `queue` and `error`. Any other text is a frame, even if parts of it cannot be
+// or it has neither `v` nor exactly one of `queue` and `error`. Any other text is a frame, even if parts of it cannot be
 // read: each such part is written, at the same position, as bytes that the core cannot read, so the core decides what
 // the paradigm's rules require for it. An unknown key in a frame, an entry or an error is ignored, and a code that is
 // not one of the five codes is read as failed.
 // A payload that cannot be converted is not such a part. The core accepts its entry, and the payload is the one byte FF,
 // which is not a CBOR value: every function that reads a value fails on it, and the connection stays open.
+// An object with the key `v`, whatever the value of the key is, is a frame of another version. It is written as bytes
+// that the core reads as such a frame, with its two ids, and nothing else in it is converted.
 bool portal_json_to_frame(portal_bytes text, portal_writer *frame);
 
-// Packs a frame that the core built, as JSON text. Returns false if the bytes are not a frame, as determined by
-// portal_cbor_unpack, if a piece of a connection frame cannot be read, or if the name or the payload of a call has no
+// Packs a frame that the core built, as JSON text. Returns false if the bytes are not a frame of version 1, as determined
+// by portal_cbor_unpack, if a piece of a connection frame cannot be read, or if the name or the payload of a call has no
 // JSON form. A reply whose payload has no JSON form is written as an error reply instead, with the code failed and the
 // message "the value has no JSON form". The ended frame is written as the core reads it, so its code is failed if the
 // code cannot be read, and a message that cannot be read, or is not valid UTF-8, is omitted, as it is in an error

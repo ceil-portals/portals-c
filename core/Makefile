@@ -2,8 +2,9 @@
 #
 #   make test     runs the tests under the sanitizers, once for each set of limits below: tests/test.c, then
 #                 tests/frames.c, which tests when a frame is sent and what it carries. Then the paradigm's
-#                 test cases: each valid frame must be read and written back to the same bytes, and each drop
-#                 case must be dropped. Then the fuzz test, once for each set of limits
+#                 test cases: each valid frame must be read and written back to the same bytes, each frame of
+#                 another version must be read as one, with its two ids, and each drop case must be dropped.
+#                 Then the fuzz test, once for each set of limits
 #   make fuzz     runs a libFuzzer program for each frame reader. tests/fuzz.mk describes it, and the fuzz test
 #   make size     reports code size and RAM on a Cortex-M33 (needs a clang with ARM targets)
 #   make clean

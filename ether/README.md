@@ -26,7 +26,7 @@ struct ether {
 
 `listen` and `unlisten` are for a medium that is shared with other peers, or that the ether leaves idle while there is nothing to listen for, as the Bluetooth LE ether does. The first `listen` starts the ether, and after the last `unlisten` it releases its medium. While nothing is listened for, its `poll` passes nothing on, and anything that arrives in the meantime is lost.
 
-An ether whose medium carries frames only for this end, such as a pipe or a serial port, has nothing to do there and leaves both NULL. It passes every frame that arrives to the core, and the core responds to a frame it does not know with the ended frame and `gone`.
+An ether whose medium carries frames only for this end, such as a pipe or a serial port, has nothing to do there and leaves both NULL. It passes every frame that arrives to the core, and the core responds with the ended frame and `gone` to a connection frame of a connection it does not know.
 
 What an ether guarantees:
 

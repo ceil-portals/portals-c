@@ -47,8 +47,9 @@
 //
 // THE FRAMES
 //
-// `unpack` reads an arrived frame as pieces: its head first, then one entry at a time. Bytes that are
-// not a frame produce no piece, and that includes a head whose `from` or `to` is not a valid id.
+// `unpack` reads an arrived frame as pieces: its head first, then one entry at a time. A frame of another
+// version is a single piece, which holds its two ids. Bytes that are not a frame produce no piece, and that
+// includes a head whose `from` or `to` is not a valid id.
 // `receive` processes one piece. `pack` adds one piece to an outgoing frame. The packager in cbor.c
 // writes the frames as CBOR and documents that layout. Nothing else in the core knows the layout, so
 // another packager can replace it with no change to the core.
@@ -109,8 +110,11 @@
 //     host remembers who sent `@enter`, and a visitor who sent the reply to it.
 //   - A frame reaches the core only on a link of its own, or when it is addressed to an id that the
 //     core listens for: on a medium shared with other ends, the ether lets nothing else through. So the
-//     core responds with the ended frame and gone to every frame of a connection it does not know,
+//     core responds with the ended frame and gone to every connection frame of a connection it does not know,
 //     unless the frame begins a connection.
+//   - A frame of another version ends its connection with failed. If the core does not know the connection,
+//     it responds with the ended frame and failed if the frame is addressed to a name that it exposes, and
+//     does not respond in any other case (rule 20).
 //   - A message that is not a text string makes a reply unreadable, and an unreadable reply ends the
 //     connection with failed. An unreadable message in the ended frame is dropped.
 //
@@ -373,6 +377,7 @@ typedef enum {
   PORTAL_PIECE_REPLY,    // an entry that replies: index, reply, code, and in `body` a payload for code 0, otherwise a message
   PORTAL_PIECE_PACKED,   // packed only: an already packed entry of this side, in `body`, after `count` others of its frame
   PORTAL_PIECE_FOOT,     // packed only: the end of a connection frame
+  PORTAL_PIECE_OTHER_VERSION, // unpacked only: a frame of another version: from and to. `whole` is false, because nothing else is read
 } portal_piece_kind;
 
 typedef struct {

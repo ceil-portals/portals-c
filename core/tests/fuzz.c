@@ -27,6 +27,7 @@ static bool inside(portal_bytes part, portal_bytes frame) {
 static bool unpacks(portal_bytes frame, const void *context) {
   portal_reader r = portal_reader_of(frame), before = r, start = r;
   uint32_t items = portal_read(&start, PORTAL_LIST), which = portal_read(&start, PORTAL_UINT), entries = 0;
+  portal_bytes from = portal_read_bytes(&start, PORTAL_TEXT), to = portal_read_bytes(&start, PORTAL_TEXT);
   portal_piece piece = { 0 };
   size_t pieces = 0;
   (void)context;
@@ -34,11 +35,15 @@ static bool unpacks(portal_bytes frame, const void *context) {
     must(inside(piece.from, frame) && inside(piece.to, frame) && inside(piece.name, frame) && inside(piece.body, frame),
          "a piece refers only to bytes of its frame");
     if (!pieces) {
-      bool ended = piece.kind == PORTAL_PIECE_ENDED;
-      must(items >= 3 && frame.at[0] <= 0x9A && which == (ended ? 3 : 0) && (ended || piece.kind == PORTAL_PIECE_HEAD),
-           "a frame is a list of at least three items that starts with 0 or 3, and its length takes at most 5 bytes (rule 13)");
-      must(portal_is_id(piece.from) && portal_is_id(piece.to), "a frame has two ids (rule 13)");
-      must(piece.whole == (r.at && (ended || items > 4)), "a head is whole if every item of it can be read");
+      bool ended = which == 3, other = which != 0 && which != 3;
+      must(items >= 3 && frame.at[0] <= 0x9A && piece.kind == (ended ? PORTAL_PIECE_ENDED : other ? PORTAL_PIECE_OTHER_VERSION : PORTAL_PIECE_HEAD),
+           "a frame is a list of at least three items, and its length takes at most 5 bytes. It starts with 0 or 3, or with another number "
+           "if it is of another version (rules 13 and 20)");
+      must(portal_is_id(from) && portal_is_id(to) && same(piece.from, from) && same(piece.to, to),
+           "a frame has two ids, which are its second and third items (rules 13 and 20)");
+      must(piece.whole == (!other && r.at && (ended || items > 4)),
+           "a head is whole if every item of it can be read, and never in a frame of another version");
+      must(!other || !piece.count, "a frame of another version has no entries (rule 20)");
       entries = piece.count;
       continue;
     }
@@ -55,6 +60,8 @@ static bool unpacks(portal_bytes frame, const void *context) {
     must(piece.whole == (e.at && items > (call ? 1u : 2u)), "an entry is whole if it has an index, and a name or a reply and a code, and every item of it can be read");
   }
   must(!pieces || pieces == entries + (size_t)1 || !r.at, "every entry that the head states has a piece, up to one that the bytes do not contain in full");
+  must(pieces || !start.at || items < 3 || !portal_is_id(from) || !portal_is_id(to),
+       "a list of at least three items that starts with a number and two ids is a frame, whatever the number is (rules 13 and 20)");
   return pieces;
 }
 
@@ -74,6 +81,7 @@ static struct {
   portal_ref later;                       // the latest call that it left for later
   uint32_t left;                          // the calls that ran and got no reply at once
   size_t listened, sent;                  // the ids that the core listens for, and the frames that it sent
+  uint32_t ended_with;                    // the code of the last ended frame that it sent
   uint32_t carried[PORTAL_MAX_CONNECTIONS]; // the entries in the last frame of each slot's connection
   uint8_t mail[8][PORTAL_FRAME_SIZE];     // the frames that it sent to the guest
   size_t mail_length[8], mails;
@@ -122,6 +130,8 @@ static void sends(uint32_t link, const uint8_t *frame, size_t length, portals_co
     app.carried[c - from->connections] = piece.count;
     for (uint32_t index = c->next - c->count; portal_cbor_unpack(&r, &piece, NULL); index++)
       must(piece.index == index, "a frame has the oldest entries, without a gap (rule 7)");
+  } else {
+    app.ended_with = piece.code;
   }
   app.sent++;
   if (link != GUEST || app.mails == 8) return;
@@ -368,6 +378,12 @@ static void arrives(portal_bytes frame, uint32_t link, uint32_t who) {
   bool goes_on = is && is->handle == was->handle;
   if (head.kind == PORTAL_PIECE_ENDED) {
     must(app.sent == sent && !goes_on, "the ended frame ends its connection, and gets no response (rule 10)");
+  } else if (head.kind == PORTAL_PIECE_OTHER_VERSION) {
+    must(!goes_on && events == (was && (was->opened || !was->hosted)),
+         "a frame of another version ends its connection, and causes no other event (rule 20)");
+    must(app.sent == sent + (was || exposes(&before, head.to)) && (app.sent == sent || app.ended_with == PORTAL_FAILED),
+         "a frame of another version gets the ended frame with failed if the core knows its connection or exposes the name that it is addressed "
+         "to, and no response in any other case (rule 20)");
   } else if (!was) {
     must(begun || app.sent == sent + 1, "a frame of a connection that the core does not know gets the ended frame (rules 3 and 11)");
   } else if (goes_on) {
@@ -567,7 +583,8 @@ static bool runs_steps(portal_bytes steps, const void *context) {
 
 // Writes a sequence of 2 to 8 frames, with up to two other steps before each. Three frames in four are a test case that
 // can be read, and the others a mutated one. One frame in four is changed after it was written for its connection: it is
-// cut, or one byte is one more, one less or another.
+// cut, or one byte is one more, one less or another. For one in eight of these, that byte is the first item of the frame,
+// so that open connections get frames of another version too.
 static size_t sequence(uint8_t *into, size_t size) {
   static const uint8_t others[] = { TICK, TICK, FLUSH, FLUSH, FLUSH, OPEN, OPEN, CLOSE, EXPOSE, UNEXPOSE, CALL, CALL, CALL, REPLY, REPLY, END_LINK };
   size_t length = 0;
@@ -585,7 +602,7 @@ static size_t sequence(uint8_t *into, size_t size) {
       if (readable(frame)) break;
     }
     step[0] = (uint8_t)((dice >> 8 & 15) << 4 | (FRAME + (dice >> 16) % (16 - FRAME)));
-    step[1] = (uint8_t)(dice >> 24 & 3 ? 0 : dice >> 32);
+    step[1] = (uint8_t)(dice >> 24 & 3 ? 0 : dice >> 56 & 7 ? dice >> 32 : 1);
     step[2] = (const uint8_t[]){ 0, 1, 255, (uint8_t)(dice >> 48) }[dice >> 40 & 3];
     step[3] = (uint8_t)frame.length;
     memmove(step + 4, frame.at, frame.length);

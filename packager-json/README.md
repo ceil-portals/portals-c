@@ -24,7 +24,7 @@ Add `src/portals_json.c` to your build with the core's `src/portals.c` and `src/
 | Function | Description |
 | --- | --- |
 | `portal_json_to_frame(text, &frame)` | Unpacks a frame that arrived as JSON text into the bytes that the core reads. Returns false if the text is not a frame |
-| `portal_frame_to_json(frame, &text)` | Packs a frame that the core built into JSON text. Returns false if the bytes are not a frame, or if a call in it has no JSON form |
+| `portal_frame_to_json(frame, &text)` | Packs a frame that the core built into JSON text. Returns false if the bytes are not a frame of version 1, or if a call in it has no JSON form |
 | `portal_json_to_value(text, &value)` | Converts one value, such as a payload, from JSON text to bytes |
 | `portal_value_to_json(value, &text)` | Converts one value from bytes to JSON text |
 
@@ -63,6 +63,10 @@ A payload that cannot be converted, because it is nested deeper than `PORTAL_JSO
 
 - **In a call**, the action runs. If it reads its payload, it returns the error that it returns for any payload it cannot read, such as `PORTAL_FAILED`. An action that does not read its payload runs as usual.
 - **In a reply**, you get `PORTAL_REPLY` with the code `PORTAL_OK` and a value that you cannot read. Treat the call as failed.
+
+## Frames of another version
+
+An object with the key `v` is a frame of another version, whatever the value of the key is. If its `from` and its `to` are ids, `portal_json_to_frame` converts it to bytes that the core reads as a frame of another version, with the two ids and nothing else. So the core handles it like such a frame that arrives as bytes, as [the core's README](../core/README.md#usage) describes. The core never sends one, and `portal_frame_to_json` returns false for it.
 
 ## Testing
 

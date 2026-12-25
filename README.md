@@ -119,7 +119,7 @@ Set each one with `-D`, with the same value for every file of the build.
 | `ETHER_BLE_PACKET_SIZE` | 244 | The largest packet it sends |
 | `ETHER_BLE_MAX_WAITING` | 8 | Packets that can wait for the core's thread, in the Zephyr port |
 
-With the defaults, one core uses 1,672 bytes of RAM, and its code is 7,333 bytes on a Cortex-M33.
+With the defaults, one core uses 1,672 bytes of RAM, and its code is 7,361 bytes on a Cortex-M33.
 
 ## Build and test
 

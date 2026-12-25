@@ -37,7 +37,8 @@
 //   end              forgets a connection, sends the ended frame, notifies the application, stops listening for this side's id
 //   push             queues an entry of this side, or ends the connection when no index is left, or when no reply fits in a frame
 //   decide           decides who replies to a call from the other side: the core itself, or an action or the application
-//   start            processes a connection frame's head: whose it is, what it acknowledges, whether its sync is from another connection
+//   start            processes a connection frame's head: whose it is, what it acknowledges, whether its sync is from another connection.
+//                    Also processes a frame of another version
 //   take             accepts an entry if it is the next one, or begins a connection with it. A call for an action runs the action
 //   confirm          drops the entries of this side that the other side has accepted
 //   say              sends this side's sync, with as many of its entries as fit
@@ -317,16 +318,20 @@ bool portal_op_decide(const portal_connection *c, portal_event *call, portals_co
 
 // Processes the head of a connection frame. A readable head whose sync is not from another connection means
 // that the other side was heard from: its connection is no longer quiet. Returns true if the frame's entries are wanted.
+// A frame of another version ends a connection that this side knows, like a head that cannot be read. If this side does
+// not know the connection, it responds with the ended frame and failed only if the frame is addressed to a name that it
+// exposes.
 bool portal_op_start(portal_connection *c, const portal_piece *head, portal_event *event, portals_core *core) {
   uint32_t sync = head->sync;
   if (!c) { // a connection this side does not know: only a frame that may begin a connection goes on, to its first entry
-    if (named(core, head->to) && head->whole && !sync && head->count) return true;
-    core->api->over(head->link, head->to, head->from, PORTAL_GONE, PORTAL_NONE, core);
+    bool exposed = named(core, head->to), other = head->kind == PORTAL_PIECE_OTHER_VERSION;
+    if (exposed && head->whole && !sync && head->count) return true;
+    if (exposed || !other) core->api->over(head->link, head->to, head->from, other ? PORTAL_FAILED : PORTAL_GONE, PORTAL_NONE, core);
     return false;
   }
   bool hosted = getFromState(c, hosted);
   if (hosted) setInState(c, link, head->link); // reply on the link the other side's latest frame came from
-  if (!head->whole || sync > PORTAL_MAX_INDEX) { // a head that cannot be read
+  if (!head->whole || sync > PORTAL_MAX_INDEX) { // a head that cannot be read, or a frame of another version
     core->api->end(c, event, PORTAL_FAILED, PORTAL_NONE, true, core);
     return false;
   }
@@ -480,7 +485,7 @@ bool portal_op_receive(const portal_piece *piece, portal_event *event, portals_c
   portal_connection *c = find(core, piece->to, piece->from);
   // The right ids, but the ether reports a sender other than the one that this side remembers. A visitor remembers one once it has entered.
   if (c && (getFromState(c, hosted) || getFromState(c, opened)) && getFromState(c, who) != piece->who) return false;
-  if (piece->kind == PORTAL_PIECE_HEAD) return core->api->start(c, piece, event, core);
+  if (piece->kind == PORTAL_PIECE_HEAD || piece->kind == PORTAL_PIECE_OTHER_VERSION) return core->api->start(c, piece, event, core);
   if (piece->kind != PORTAL_PIECE_ENDED) return core->api->take(c, piece, event, core);
   // The ended frame ends the connection, and nothing responds to it.
   if (c) core->api->end(c, event, piece->code - 1u < PORTAL_TIMEOUT ? (portal_code)piece->code : PORTAL_FAILED, piece->body, false, core);

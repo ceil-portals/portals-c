@@ -150,6 +150,19 @@ static size_t ending(portal_writer w, portal_bytes from, portal_bytes to, uint32
   if (code != UINT32_MAX && message) portal_write_text(&w, message);
   return w.length;
 }
+// A frame of another version: [which, from, to, 0, [<[1, "@enter"]>]]. After its ids, it has the items of a frame that begins
+// a connection, which a core must not read.
+static size_t another(portal_writer w, uint32_t which, portal_bytes from, portal_bytes to) {
+  uint8_t room[16];
+  portal_write(&w, PORTAL_LIST, 5);
+  portal_write(&w, PORTAL_UINT, which);
+  portal_write_bytes(&w, PORTAL_TEXT, from);
+  portal_write_bytes(&w, PORTAL_TEXT, to);
+  portal_write(&w, PORTAL_UINT, 0);
+  portal_write(&w, PORTAL_LIST, 1);
+  portal_write_bytes(&w, PORTAL_BYTES, calling(PORTAL_WRITER(room), 1, "@enter"));
+  return w.length;
+}
 
 // ── the nodes, and the wire between them ─────────────────────────────────────
 
@@ -209,7 +222,7 @@ typedef struct {
 
 static packet wire[128], corpus[128], kept, nothing;
 static size_t sent, taken, longest, frames;
-static node pool[176];
+static node pool[192];
 static size_t nodes;
 static bool trace, muted;
 static bool (*lose)(const packet *); // loses one frame
@@ -1536,26 +1549,21 @@ int main(void) {
     // Rule 13: frames that are not one of the two kinds.
     pair p = bumped();
     portal_bytes vid = id_in(p.v, p.key);
-    static const uint8_t single[] = { 0x83, 0x01, 0x66, 's', 'e', 'n', 's', 'o', 'r', 0x64, 'b', 'u', 'm', 'p' }; // [1, "sensor", "bump"]
-    static const uint8_t answer[] = { 0x83, 0x02, 0x66, 's', 'e', 'n', 's', 'o', 'r', 0x00 };                     // [2, "sensor", 0]
+    static const uint8_t answer[] = { 0x83, 0x02, 0x66, 's', 'e', 'n', 's', 'o', 'r', 0x00 }; // [2, "sensor", 0]
     static const uint8_t bare[] = { 0x00 };
-    uint8_t one_end[64], other_kind[128];
+    uint8_t one_end[64];
     portal_writer w = PORTAL_WRITER(one_end); // [0, from]
     portal_write(&w, PORTAL_LIST, 2);
     portal_write(&w, PORTAL_UINT, 0);
     portal_write_bytes(&w, PORTAL_TEXT, vid);
-    size_t kind = written(PORTAL_WRITER(other_kind), vid, portal_bytes_of("sensor"), 50001, 1, (portal_bytes[]){ calling(PORTAL_WRITER(e1), 3, "bump") });
-    other_kind[1] = 7; // [7, from, to, ...]
     since = sent;
-    arrive(p.s, single, sizeof single), arrive(p.s, answer, sizeof answer), arrive(p.s, bare, sizeof bare);
-    arrive(p.s, one_end, w.length), arrive(p.s, other_kind, kind);
+    arrive(p.s, answer, sizeof answer), arrive(p.s, bare, sizeof bare), arrive(p.s, one_end, w.length);
     arrive(p.s, raw,
            written(PORTAL_WRITER(raw), portal_bytes_of(""), portal_bytes_of("sensor"), 50001, 1, (portal_bytes[]){ calling(PORTAL_WRITER(e1), 3, "bump") }));
     arrive(p.s, raw,
            written(PORTAL_WRITER(raw), portal_bytes_of("0123456789abcdef0123456789abcdef01234"), portal_bytes_of("sensor"), 50001, 1,
                    (portal_bytes[]){ calling(PORTAL_WRITER(e1), 3, "bump") }));
-    check("frames that are not one of the two kinds are dropped: version 0's single call and its answer, one end only, "
-          "an id of 0 or 37 bytes, another first item",
+    check("frames that are not one of the two kinds are dropped: version 0's answer to a single call, one end only, an id of 0 or 37 bytes",
           count_since(since, p.s) == 0 && p.s->bumps == 1);
     arrive(p.s, raw, after(PORTAL_WRITER(raw), p, 50001));
     check("and the connection goes on: the same call in a right frame runs", p.s->bumps == 2);
@@ -1868,6 +1876,117 @@ int main(void) {
     run(); // the frames of the host, which are dropped then
     check("until it has the reply to @enter, a visitor accepts one from any sender, and then drops the frames of the host",
           entered && !v->closes && getFromState(place(v, key), sync) == 700);
+  }
+  {
+    // Rule 20: a frame of another version, for a connection that the core does not know. The core exposes "sensor", and its
+    // own visit into "elsewhere" is entering.
+    static const uint32_t numbers[] = { 1, 2, 4, 24, 4294967295u };
+    static const uint8_t single[] = { 0x83, 0x01, 0x66, 's', 'e', 'n', 's', 'o', 'r', 0x64, 'b', 'u', 'm', 'p' }; // [1, "sensor", "bump"]
+    static const uint8_t no_from[] = { 0x83, 0x04, 0x60, 0x66, 's', 'e', 'n', 's', 'o', 'r' };                    // [4, "", "sensor"]
+    static const uint8_t no_to[] = { 0x82, 0x04, 0x62, 'a', '1' };                                                // [4, "a1"]
+    static uint8_t before[sizeof(portal_connection) * PORTAL_MAX_CONNECTIONS];
+    node *s = make("sensor"), *nobody = make("nobody");
+    nobody->dead = true;
+    join(nobody, 1, s, 1, 0);
+    portal_expose(&s->core, "sensor", "a gauge", PORTAL_NO_ACTIONS, NULL);
+    uint32_t inside = portal_open(&s->core, "elsewhere", 1);
+    portal_bytes stranger = portal_bytes_of("stranger");
+    memcpy(before, getFromState(&s->core, connections), sizeof before);
+    bool rejected = true, silent = true;
+    for (size_t i = 0; i < sizeof numbers / sizeof *numbers; i++) {
+      since = sent;
+      arrive(s, raw, another(PORTAL_WRITER(raw), numbers[i], stranger, portal_bytes_of("sensor")));
+      seen over = seen_of(from_since(since, s));
+      rejected = rejected && !strcmp(said(since, s), "failed") && portal_is(over.from, "sensor") && portal_is(over.to, "stranger");
+    }
+    bool nothing_called = !s->asked_in && !s->opens && !s->closes && !s->calls && !memcmp(before, getFromState(&s->core, connections), sizeof before);
+    check("a frame of another version, addressed to a name exposed here: the ended frame with failed. No connection begins, and neither "
+          "`allow` nor the app is called",
+          rejected && nothing_called);
+    for (int shared = 0; shared < 2; shared++) { // on a shared medium, the ether lets through only the frame for the id of the visit
+      s->links[1].shared = shared;
+      since = sent;
+      arrive(s, single, sizeof single); // version 0's single call, which is read as a frame from "sensor" to "bump"
+      arrive(s, raw, another(PORTAL_WRITER(raw), 4, stranger, portal_bytes_of("elsewhere")));
+      arrive(s, raw, another(PORTAL_WRITER(raw), 4, stranger, id_in(s, inside)));
+      silent = silent && !count_since(since, s);
+    }
+    check("a frame of another version, addressed to any other id, gets no response, on a dedicated link and on a shared medium",
+          silent && !s->closes && !memcmp(before, getFromState(&s->core, connections), sizeof before));
+    s->links[1].shared = false;
+    since = sent;
+    arrive(s, no_from, sizeof no_from), arrive(s, no_to, sizeof no_to);
+    check("a list that starts with 4, with an empty from or no to, is not a frame of another version: no response",
+          !count_since(since, s) && !memcmp(before, getFromState(&s->core, connections), sizeof before));
+
+    node *v = make("v");
+    join(v, 1, nobody, 1, 0);
+    uint32_t key = portal_open(&v->core, "sensor", 1);
+    portal_flush(&v->core);
+    since = sent;
+    arrive(v, raw, another(PORTAL_WRITER(raw), 4, portal_bytes_of("sensor"), id_in(v, key)));
+    check("a visitor that is entering gets a frame of another version from the host: the visit ends with failed, and the ended frame is sent",
+          !strcmp(said(since, v), "failed") && v->closes == 1 && v->closed == key && v->closed_with == PORTAL_FAILED && !v->entered &&
+            !held_on(v, 1, false) && !v->hearing);
+    taken = sent;
+  }
+  {
+    // Rule 20, for an open connection. The host gets the frame, and in the second round the visitor: first from another sender,
+    // and then from the one that it remembers. The ether reports the visitor as 5 and the host as 6.
+    portal_bytes name = portal_bytes_of("sensor");
+    uint8_t before[sizeof(portal_connection)], frame[64];
+    bool dropped = true, ended = true;
+    for (int round = 0; round < 2; round++) {
+      node *v = make("v"), *s = sensor(v, 50000, 0), *to = round ? v : s;
+      v->links[1].who = 5, s->links[1].who = 6;
+      uint32_t key = portal_open(&v->core, "sensor", 1);
+      portal_call(&v->core, key, "bump", PORTAL_NONE);
+      run();
+      const portal_connection *held = place(to, round ? key : s->opened);
+      size_t length = another(PORTAL_WRITER(frame), 4, round ? name : id_in(v, key), round ? id_in(v, key) : name);
+      memcpy(before, held, sizeof before);
+      since = sent;
+      inject(NULL, to, 1, 7, frame, length);
+      hand();
+      dropped = dropped && !count_since(since, to) && !memcmp(before, held, sizeof before);
+      a = portal_call(&v->core, key, "bump", PORTAL_NONE);
+      run();
+      dropped = dropped && as_uint(body_of(v, key, a)) == 2 && !v->closes && !s->closes;
+      since = sent;
+      inject(NULL, to, 1, round ? 6 : 5, frame, length);
+      run(); // the ended frame reaches the other side, too
+      ended = ended && !strcmp(said(since, to), "failed") && v->closes == 1 && v->closed == key && v->closed_with == PORTAL_FAILED &&
+              s->closes == 1 && s->closed == s->opened && s->closed_with == PORTAL_FAILED && !held_on(v, 1, false) && !held_on(s, 1, false);
+    }
+    check("a frame of another version from another sender is dropped: the connection stays open, and the next call runs", dropped);
+    check("a frame of another version from the sender that a host or a visitor remembers: the connection ends with failed, and the ended "
+          "frame is sent",
+          ended);
+
+    // Over HTTP, each request is a separate link, and the response to it is the only frame that can be sent.
+    pair p = bumped();
+    node *nobody = make("nobody");
+    nobody->dead = true;
+    join(nobody, 1, p.s, 2, 0);
+    since = sent;
+    inject(NULL, p.s, 2, 0, frame, another(PORTAL_WRITER(frame), 4, id_in(p.v, p.key), name));
+    hand();
+    check("the host sends that ended frame on the link on which the frame of another version arrived",
+          count_since(since, p.s) == 1 && from_since(since, p.s)->to == nobody && seen_of(from_since(since, p.s)).code == PORTAL_FAILED);
+
+    // A visitor and a host that each read the other's frames as those of another version: on the wire, 0 becomes 4, and 3
+    // becomes 7.
+    node *v = make("v"), *s = sensor(v, 50000, 0);
+    portal_open(&v->core, "sensor", 1);
+    since = taken = sent;
+    for (portal_flush(&v->core); taken < sent && sent - since < 20; portal_flush(&v->core), portal_flush(&s->core)) {
+      packet k = wire[taken++ % 128];
+      k.bytes[1] ^= 4;
+      deliver(&k);
+    }
+    check("a visitor enters a host of another version: it is rejected with failed, and after four frames neither side responds",
+          sent - since == 4 && v->closes == 1 && v->closed_with == PORTAL_FAILED && !v->entered && !s->asked_in && !s->opens && !s->closes &&
+            !held_on(s, 1, false));
   }
   {
     // Nothing is kept between two pieces of a frame. The app ends a connection while its frame is

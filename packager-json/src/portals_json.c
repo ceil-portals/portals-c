@@ -523,7 +523,7 @@ static void entry_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
     return;
   }
   if (call) { // [index, name, payload?]: a call carries no error
-    head(w, PORTAL_LIST, 2 + (payload || error));
+    head(w, PORTAL_LIST, payload || error ? 3 : 2);
     head(w, PORTAL_UINT, index);
     string_in(w, call, end);
     if (error) put_null(w);
@@ -531,7 +531,7 @@ static void entry_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
     return;
   }
   uint32_t code = error && !payload ? code_of(error, end, &message) : 0;
-  head(w, PORTAL_LIST, error && !code ? 3 : 3 + (payload || message)); // [index, reply, code, body?]
+  head(w, PORTAL_LIST, (error && !code) || !(payload || message) ? 3 : 4); // [index, reply, code, body?]
   head(w, PORTAL_UINT, index);
   head(w, PORTAL_UINT, reply);
   if (error && !code) { // both payload and error, or an error that cannot be read

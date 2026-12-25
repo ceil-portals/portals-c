@@ -16,8 +16,10 @@
 // When a function returns false, the writer does not hold a valid result.
 //
 // JSON is read strictly, as RFC 8259 defines it. A string that contains an unescaped control character, or bytes that
-// are not valid UTF-8, is not JSON. Text nested deeper than twice PORTAL_JSON_DEPTH, 128 levels by default, is rejected
-// in the same way. If a key appears more than once in a frame, an entry or an error, its last value is used.
+// are not valid UTF-8, is not JSON. Text nested deeper than 1024 levels, or than twice PORTAL_JSON_DEPTH if that is
+// more, is rejected in the same way. This limit is higher than the one for a value, PORTAL_JSON_DEPTH, so that a payload
+// from a side with a higher limit fails only its call, and the connection stays open. If a key appears more than once in
+// a frame, an entry or an error, its last value is used.
 //
 // VALUES
 //
@@ -50,7 +52,7 @@ extern "C" {
 
 // How many levels deep lists and maps can be nested in a value that is converted: a number from 2 to 16384. To set
 // another number than 64, define it when you compile portals_json.c, for example with -DPORTAL_JSON_DEPTH=128. While
-// a value is converted, each level uses one size_t on the stack.
+// a value is converted, each level uses stack space: two size_t from text to bytes, and one from bytes to text.
 #ifndef PORTAL_JSON_DEPTH
 #define PORTAL_JSON_DEPTH 64
 #endif

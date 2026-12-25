@@ -61,18 +61,27 @@
 // HOW IT READS
 //
 // Text is first checked as JSON in one pass, which keeps a bit per open array or object, up to READ_DEPTH. Then it is
-// walked: skipping a value only counts brackets. A value is converted token by token: an array or an object is counted
-// before its head is written, and a payload or an entry is converted once to count its bytes and once more to write
-// them, so every function runs in time proportional to its input times the depth of its values. Bytes are read with a
-// stack of the items left in each open list and map, up to VALUE_DEPTH.
+// walked: skipping a value only counts brackets. A value is converted token by token, and a payload or an entry is
+// converted once to count its bytes and once more to write them.
+//
+// The head of a list or a map states how many items it has, which is known when its array or object ends. So one byte is
+// reserved for the head, the items are counted while they are converted, and the head is written at the closing bracket.
+// The head for 24 items or more is longer than one byte, so the items are moved to make room for it. Every function runs
+// in time proportional to its input, except for these moves: a byte is moved at most once for each list or map around it
+// that has 24 items or more.
+//
+// Text is converted with a stack of the start and the item count of each open list and map, and bytes are read with a
+// stack of the items left in each, both up to VALUE_DEPTH.
 
 #include "portals_json.h"
 #include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-// How deep text is read, and how deep a value is converted. A frame as text has 3 levels around a payload.
-enum { READ_DEPTH = 2 * PORTAL_JSON_DEPTH, VALUE_DEPTH = PORTAL_JSON_DEPTH };
+// How deep text is read, and how deep a value is converted. A frame as text has 3 levels around a payload. Text is read
+// deeper than a value is converted, so a payload from a side with a higher limit fails only its call: the frame is read,
+// and the payload in it becomes the byte FF.
+enum { READ_DEPTH = PORTAL_JSON_DEPTH > 512 ? 2 * PORTAL_JSON_DEPTH : 1024, VALUE_DEPTH = PORTAL_JSON_DEPTH };
 typedef char portal_json_depth[PORTAL_JSON_DEPTH >= 2 && PORTAL_JSON_DEPTH <= 16384 ? 1 : -1];
 enum { CBOR_NULL = 0xf6, NO_VALUE = 0xff };   // CBOR null marks a part that cannot be read, and FF a payload that cannot be converted
 
@@ -407,21 +416,40 @@ static void string_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
   text_in(w, at, end);
 }
 
-// Writes the value at `at` as CBOR, one token after another. Returns false if it cannot be converted: arrays and
-// objects nested deeper than VALUE_DEPTH, or a number too large for a 64-bit float.
+// Writes the head of a list or a map whose items are already written. `start` is the position of the byte that was
+// reserved for the head, and the items follow it. If the head is longer than that byte, the items are moved.
+static void head_before_items(portal_writer *w, size_t start, unsigned major, size_t count) {
+  uint8_t bytes[9];
+  portal_writer h = { bytes, sizeof bytes, 0 };
+  head(&h, major, count);
+  size_t size = h.length, items = w->length - start - 1;
+  put(w, bytes, size - 1); // extends the result by the bytes that were not reserved
+  if (w->length > w->capacity) return;
+  if (size > 1) memmove(w->bytes + start + size, w->bytes + start + 1, items);
+  memcpy(w->bytes + start, bytes, size);
+}
+
+// Writes the value at `at` as CBOR, one token after another, and the head of a list or a map after its items. Returns
+// false if it cannot be converted: arrays and objects nested deeper than VALUE_DEPTH, or a number too large for a 64-bit
+// float.
 static bool value_in(portal_writer *w, const uint8_t *at, const uint8_t *end) {
-  size_t depth = 0;
+  size_t starts[VALUE_DEPTH], counts[VALUE_DEPTH], depth = 0; // for each open list and map
   do {
     at = skip_whitespace(at, end);
     if (at >= end) return false;
     uint8_t c = *at;
     if (c == '[' || c == '{') {
-      if (depth++ == VALUE_DEPTH) return false;
-      head(w, c == '[' ? PORTAL_LIST : PORTAL_MAP, count_items(at, end));
-      at++;
+      if (depth == VALUE_DEPTH) return false;
+      at = skip_whitespace(at + 1, end);
+      starts[depth] = w->length;
+      counts[depth++] = at < end && *at != ']' && *at != '}'; // the first item, and each comma adds one more
+      put(w, (const uint8_t[]){ 0 }, 1);                      // the byte reserved for the head
     } else if (c == ']' || c == '}') {
       depth--, at++;
-    } else if (c == ',' || c == ':') {
+      head_before_items(w, starts[depth], c == ']' ? PORTAL_LIST : PORTAL_MAP, counts[depth]);
+    } else if (c == ',') {
+      counts[depth - 1]++, at++;
+    } else if (c == ':') {
       at++;
     } else if (c == '"') {
       string_in(w, at, end);

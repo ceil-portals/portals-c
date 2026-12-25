@@ -3,7 +3,8 @@
 #   make test     runs the tests under the sanitizers: values and frames in both directions, the paradigm's test
 #                 cases as text, the rules through a core, the two size bounds, and a deterministic fuzz test; then
 #                 the convert tool on one frame, payloads nested as deep as they can be, with the default
-#                 PORTAL_JSON_DEPTH and with a depth of 4, and the fuzz test of each of the four functions
+#                 PORTAL_JSON_DEPTH and with a depth of 4, the heads of lists and maps of every length, and the
+#                 fuzz test of each of the four functions
 #   make fuzz     runs a libFuzzer program for each function. ../core/tests/fuzz.mk describes it, and the fuzz test
 #   make clean
 #
@@ -17,7 +18,7 @@ C = ../core
 CHECKED = -std=c99 -Wall -Wextra -Wpedantic -Wconversion -Isrc -I$(C)/src -g -O1 -fsanitize=address,undefined \
   -fno-sanitize-recover=all
 
-test: $(BUILD)/json $(BUILD)/convert $(BUILD)/nesting $(BUILD)/nesting-4
+test: $(BUILD)/json $(BUILD)/convert $(BUILD)/nesting $(BUILD)/nesting-4 $(BUILD)/heads
 	@if [ -n "$(V)" ]; then $(BUILD)/json $(abspath $(PARADIGM))/examples.txt; \
 	elif $(BUILD)/json $(abspath $(PARADIGM))/examples.txt > $(BUILD)/json.log 2>&1; then \
 	  echo "c, frames as JSON text: $$(tail -1 $(BUILD)/json.log)"; \
@@ -28,6 +29,7 @@ test: $(BUILD)/json $(BUILD)/convert $(BUILD)/nesting $(BUILD)/nesting-4
 	else echo "c, the convert tool: FAIL on the paradigm's 46-byte frame"; exit 1; fi
 	@$(BUILD)/nesting
 	@$(BUILD)/nesting-4
+	@$(BUILD)/heads
 	@$(FUZZ_TEST)
 
 # The frame from the paradigm's README, as text and as bytes, for the convert tool.
@@ -54,9 +56,13 @@ $(BUILD)/nesting-4: src/portals_json.c src/portals_json.h tests/nesting.c $(C)/s
 	@mkdir -p $(BUILD)
 	@$(CC) $(CHECKED) -DPORTAL_JSON_DEPTH=4 $(C)/src/cbor.c src/portals_json.c tests/nesting.c -o $@
 
+$(BUILD)/heads: src/portals_json.c src/portals_json.h tests/heads.c $(C)/src/cbor.c $(C)/src/portals.h
+	@mkdir -p $(BUILD)
+	@$(CC) $(CHECKED) $(C)/src/cbor.c src/portals_json.c tests/heads.c -o $@
+
 clean:
 	rm -rf $(BUILD)/json $(BUILD)/json.dSYM $(BUILD)/json.log $(BUILD)/convert $(BUILD)/convert.dSYM $(BUILD)/nesting \
-	  $(BUILD)/nesting.dSYM $(BUILD)/nesting-4 $(BUILD)/nesting-4.dSYM
+	  $(BUILD)/nesting.dSYM $(BUILD)/nesting-4 $(BUILD)/nesting-4.dSYM $(BUILD)/heads $(BUILD)/heads.dSYM
 
 .PHONY: test clean
 

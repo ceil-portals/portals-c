@@ -12,6 +12,7 @@ The library uses no heap, and needs `strtod` and `snprintf` from the C library.
 | `src/portals_json.c` | The JSON packager, used by an ether. The core does not need it |
 | `tests/json.c` | Tests the JSON packager, including against the paradigm's test cases and through a core |
 | `tests/nesting.c` | Tests payloads of deeply nested arrays and maps, at the limits of the nesting and beyond them |
+| `tests/heads.c` | Tests the heads of lists and maps at the item counts where a head gets longer, also in a buffer that is too small |
 | `tests/fuzz.c` | The fuzz test of the four functions, with the inputs of `tests/fuzz.h` in `../core` |
 | `tests/convert.c` | `convert`, a command-line tool for testing the JSON packager from other programs. It converts each line of its input with the packager |
 | `Makefile` | `make test` and `make fuzz` |

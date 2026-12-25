@@ -728,6 +728,8 @@ static void payloads(void) {
   char deep[2 * 65 + 1], fits[2 * 64 + 1];
   memset(deep, '[', 65), memset(deep + 65, ']', 65), deep[130] = 0;
   memset(fits, '[', 64), memset(fits + 64, ']', 64), fits[128] = 0;
+  char deeper[2 * 300 + 1]; // from a side with a higher limit: more than twice the levels that this side converts
+  memset(deeper, '[', 300), memset(deeper + 300, ']', 300), deeper[600] = 0;
   const struct {
     const char *action, *payload, *reply, *name;
   } calls[] = {
@@ -740,6 +742,8 @@ static void payloads(void) {
     { "echo", deep, "\"error\":{\"code\":\"failed\",\"message\":\"the value has no JSON form\"}",
       "a call with a payload nested 65 deep: the reply of an action that returns it is failed, because it has no JSON form" },
     { "write", deep, "\"error\":{\"code\":\"unknown\"}", "a call with a payload nested 65 deep, to an action that does not exist: unknown" },
+    { "levels", deeper, "\"error\":{\"code\":\"failed\"}",
+      "a call with a payload nested 300 deep: the action that reads it replies with failed, and the connection stays open" },
     { "levels", "[]", "\"payload\":1", "after all of these calls, the next one on the same connection runs" },
   };
   portal_expose(&host, "reader", "reads payloads", PORTAL_ACTIONS(reader_actions), NULL);
@@ -770,6 +774,15 @@ static void payloads(void) {
   check("a call of the host with a payload nested 65 deep: the application gets it with a value that every reader fails on, and only that call fails",
         events.calls == 1 && events.unreadable && !events.closes &&
           sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"sync\":10,\"queue\":[{\"index\":4,\"reply\":10,\"error\":{\"code\":\"failed\"}}]}"));
+  portal_call(&visitor, visit, "read", PORTAL_NONE);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":5,\"queue\":[{\"index\":11,\"reply\":5,\"payload\":%s}]}", deeper);
+  check("a reply with a payload nested 300 deep: the application gets a value that every reader fails on, and the visit stays open",
+        events.replies == 1 && events.replied == PORTAL_OK && events.unreadable && !events.closes &&
+          sent_frames_are("{\"from\":\"0000000000000000\",\"to\":\"sensor\",\"sync\":11,\"queue\":[]}"));
+  portal_call(&visitor, visit, "read", PORTAL_NONE);
+  arrive(&visitor, "{\"from\":\"sensor\",\"to\":\"0000000000000000\",\"sync\":6,\"queue\":[{\"index\":12,\"reply\":6,\"payload\":{\"celsius\":21}}]}");
+  check("after that reply too, the next call of the same visit gets its reply",
+        events.replies == 1 && events.replied == PORTAL_OK && !events.unreadable && !events.closes);
   portal_close(&visitor, visit);
 }
 

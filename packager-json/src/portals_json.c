@@ -71,7 +71,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { READ_DEPTH = 128, VALUE_DEPTH = 64 }; // how deep text is read, and how deep a value is converted
+// How deep text is read, and how deep a value is converted. A frame as text has 3 levels around a payload.
+enum { READ_DEPTH = 2 * PORTAL_JSON_DEPTH, VALUE_DEPTH = PORTAL_JSON_DEPTH };
+typedef char portal_json_depth[PORTAL_JSON_DEPTH >= 2 && PORTAL_JSON_DEPTH <= 16384 ? 1 : -1];
 enum { CBOR_NULL = 0xf6, NO_VALUE = 0xff };   // CBOR null marks a part that cannot be read, and FF a payload that cannot be converted
 
 // `double` must be IEEE 754 binary64, and `float` binary32: otherwise this line fails to compile.
@@ -197,7 +199,7 @@ static const uint8_t *key_end(const uint8_t *at, const uint8_t *end) {
 // Returns whether the text is one JSON value, optionally surrounded by whitespace, nested at most READ_DEPTH levels
 // deep.
 static bool is_json(const uint8_t *at, const uint8_t *end) {
-  uint8_t objects[READ_DEPTH / 8] = { 0 }; // bit d is set when the array or object at depth d is an object
+  uint8_t objects[(READ_DEPTH + 7) / 8] = { 0 }; // bit d is set when the array or object at depth d is an object
   size_t depth = 0;
   for (at = skip_whitespace(at, end);;) {
     if (at == end) return false; // a value must start here
@@ -713,14 +715,14 @@ static bool item(portal_reader *r, unsigned *major, unsigned *info, uint64_t *nu
 // Writes a CBOR value as JSON text, one item after another. Returns false if it has no JSON form.
 static bool value_out(portal_writer *w, portal_bytes value) {
   size_t items_left[VALUE_DEPTH], depth = 0; // for each open list and map, where a map counts keys and values
-  uint64_t maps = 0;                         // bit d is set when the list or map at depth d is a map
+  uint8_t maps[(VALUE_DEPTH + 7) / 8] = { 0 }; // bit d is set when the list or map at depth d is a map
   portal_reader r = portal_reader_of(value);
   if (!value.length) return false;
   for (;;) {
     unsigned major, info;
     uint64_t number;
     double real;
-    bool key = depth && maps >> (depth - 1) & 1 && items_left[depth - 1] % 2 == 0;
+    bool key = depth && maps[(depth - 1) / 8] >> (depth - 1) % 8 & 1 && items_left[depth - 1] % 2 == 0;
     if (!item(&r, &major, &info, &number) || (key && major != PORTAL_TEXT)) return false;
     size_t remaining = (size_t)(r.end - r.at), items = major == PORTAL_MAP ? 2 : 1;
     if (major == PORTAL_UINT || major == PORTAL_NEGATIVE) {
@@ -740,7 +742,8 @@ static bool value_out(portal_writer *w, portal_bytes value) {
       put(w, major == PORTAL_LIST ? "[" : "{", 1);
       if (number) {
         items_left[depth] = (size_t)number * items;
-        maps = major == PORTAL_MAP ? maps | (uint64_t)1 << depth : maps & ~((uint64_t)1 << depth);
+        if (major == PORTAL_MAP) maps[depth / 8] = (uint8_t)(maps[depth / 8] | 1u << depth % 8);
+        else maps[depth / 8] = (uint8_t)(maps[depth / 8] & ~(1u << depth % 8));
         depth++;
         continue;
       }
@@ -754,7 +757,7 @@ static bool value_out(portal_writer *w, portal_bytes value) {
       return false; // a tag, undefined, or another simple value
     }
     for (; depth; depth--) { // the item is complete, and so is each list and map that it completes
-      bool map = maps >> (depth - 1) & 1;
+      bool map = maps[(depth - 1) / 8] >> (depth - 1) % 8 & 1;
       if (--items_left[depth - 1]) {
         put(w, map && items_left[depth - 1] % 2 ? ":" : ",", 1);
         break;

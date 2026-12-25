@@ -16,8 +16,8 @@
 // When a function returns false, the writer does not hold a valid result.
 //
 // JSON is read strictly, as RFC 8259 defines it. A string that contains an unescaped control character, or bytes that
-// are not valid UTF-8, is not JSON. Text nested deeper than 128 levels is rejected in the same way. If a key appears
-// more than once in a frame, an entry or an error, its last value is used.
+// are not valid UTF-8, is not JSON. Text nested deeper than twice PORTAL_JSON_DEPTH, 128 levels by default, is rejected
+// in the same way. If a key appears more than once in a frame, an entry or an error, its last value is used.
 //
 // VALUES
 //
@@ -33,11 +33,11 @@
 //     that reads back as the same 64-bit float, formatted the way JavaScript formats a number, and a NaN or an infinity
 //     as null; a text string as a string; a byte string as an array of its bytes; a list as an array; a map whose keys
 //     are all text strings as an object, with its members in the same order. The text is compact: no whitespace.
-//   - A value is not converted, in either direction, if it is nested deeper than 64 levels, and a value in text is not
-//     converted if it holds a number too large for a 64-bit float. A value in bytes has no JSON form, and is not
-//     converted, if it holds a text string that is not valid UTF-8, a map key that is not a text string, a tag,
-//     undefined, a simple value other than false, true and null, or an indefinite length, or if bytes are left over
-//     after the value.
+//   - A value is not converted, in either direction, if it is nested deeper than PORTAL_JSON_DEPTH levels, 64 by
+//     default, and a value in text is not converted if it holds a number too large for a 64-bit float. A value in
+//     bytes has no JSON form, and is not converted, if it holds a text string that is not valid UTF-8, a map key that
+//     is not a text string, a tag, undefined, a simple value other than false, true and null, or an indefinite
+//     length, or if bytes are left over after the value.
 
 #ifndef PORTALS_JSON_H
 #define PORTALS_JSON_H
@@ -46,6 +46,13 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+// How many levels deep lists and maps can be nested in a value that is converted: a number from 2 to 16384. To set
+// another number than 64, define it when you compile portals_json.c, for example with -DPORTAL_JSON_DEPTH=128. While
+// a value is converted, each level uses one size_t on the stack.
+#ifndef PORTAL_JSON_DEPTH
+#define PORTAL_JSON_DEPTH 64
 #endif
 
 // The largest size of a result, for a buffer that holds any result. Both bounds hold for a frame and for a value.

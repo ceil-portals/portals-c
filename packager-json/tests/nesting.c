@@ -6,9 +6,10 @@
 //
 //   - A payload of 1 MB with as many levels as fit in it, which is longer than any frame of the ethers in this
 //     repository: portal_cbor_unpack reads its frame, and the four functions of the packager return false.
-//   - 64 levels convert in both directions, and 65 do not. In a frame as text, an entry with a payload of 65 levels can be
-//     read, and its payload cannot.
-//   - Text of 128 levels is JSON, and text of 129 is not. A frame has 3 levels around the payload.
+//   - PORTAL_JSON_DEPTH levels convert in both directions, and one level more does not. In a frame as text, an entry
+//     with such a payload can be read, and its payload cannot.
+//   - Text of twice PORTAL_JSON_DEPTH levels is JSON, and text of one level more is not. A frame has 3 levels around
+//     the payload. This check needs a PORTAL_JSON_DEPTH of 4 or more.
 //
 // It prints the checks that fail and one line with the result, and exits with 1 if any check fails.
 #include "portals_json.h"
@@ -71,7 +72,7 @@ static portal_bytes text_frame_of(portal_bytes payload) {
 
 // Converts, and returns whether the result is `expected`, or whether there is none if `expected` is PORTAL_NONE.
 static bool gives(bool (*convert)(portal_bytes from, portal_writer *into), portal_bytes from, portal_bytes expected) {
-  static uint8_t room[1024];
+  static uint8_t room[256 + 12 * PORTAL_JSON_DEPTH]; // a level is at most 5 characters, and text has twice the levels
   portal_writer w = PORTAL_WRITER(room);
   bool converted = convert(from, &w);
   return expected.at ? converted && w.length == expected.length && !memcmp(room, expected.at, w.length) : !converted;
@@ -80,7 +81,7 @@ static bool gives(bool (*convert)(portal_bytes from, portal_writer *into), porta
 // Returns whether a frame as text with this payload converts to a frame. `only_payload_unreadable` is then whether its
 // entry can be read, and the payload in it cannot.
 static bool reads_text(portal_bytes payload, bool *only_payload_unreadable) {
-  static uint8_t room[1024];
+  static uint8_t room[256 + 12 * PORTAL_JSON_DEPTH];
   portal_writer w = PORTAL_WRITER(room);
   portal_piece piece = { 0 };
   bool converted = portal_json_to_frame(text_frame_of(payload), &w);
@@ -100,17 +101,18 @@ int main(void) {
     check(maps, "portal_json_to_frame and portal_json_to_value return false for the deepest payload",
           text.length >= SIZE - 4 && !reads_text(text, &only_payload) && gives(portal_json_to_value, text, PORTAL_NONE));
 
-    value = nested_value(maps, 64), text = nested_text(maps, 64);
-    check(maps, "64 levels convert in both directions",
+    value = nested_value(maps, PORTAL_JSON_DEPTH), text = nested_text(maps, PORTAL_JSON_DEPTH);
+    check(maps, "PORTAL_JSON_DEPTH levels convert in both directions",
           gives(portal_value_to_json, value, text) && gives(portal_json_to_value, text, value) && gives(portal_frame_to_json, frame_of(value), text_frame_of(text)) &&
             gives(portal_json_to_frame, text_frame_of(text), frame_of(value)));
-    value = nested_value(maps, 65), text = nested_text(maps, 65);
-    check(maps, "65 levels do not convert, and in a frame as text, their entry can be read and only their payload cannot",
+    value = nested_value(maps, PORTAL_JSON_DEPTH + 1), text = nested_text(maps, PORTAL_JSON_DEPTH + 1);
+    check(maps, "one level more does not convert, and in a frame as text, its entry can be read and only its payload cannot",
           gives(portal_value_to_json, value, PORTAL_NONE) && gives(portal_json_to_value, text, PORTAL_NONE) &&
             gives(portal_frame_to_json, frame_of(value), PORTAL_NONE) && reads_text(text, &only_payload) && only_payload);
-    check(maps, "a frame as text has at most 128 levels, of which 125 are the payload's",
-          reads_text(nested_text(maps, 125), &only_payload) && only_payload && !reads_text(nested_text(maps, 126), &only_payload));
+    check(maps, "a frame as text has at most twice PORTAL_JSON_DEPTH levels, of which 3 are around the payload",
+          reads_text(nested_text(maps, 2 * PORTAL_JSON_DEPTH - 3), &only_payload) && only_payload &&
+            !reads_text(nested_text(maps, 2 * PORTAL_JSON_DEPTH - 2), &only_payload));
   }
-  printf("c, nested payloads: %s, %d checks\n", failed ? "FAIL" : "PASS", checks);
+  printf("c, nested payloads, at most %d levels: %s, %d checks\n", PORTAL_JSON_DEPTH, failed ? "FAIL" : "PASS", checks);
   return failed ? 1 : 0;
 }
